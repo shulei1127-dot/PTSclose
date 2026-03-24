@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+import shutil
+from pathlib import Path
+
+from services.pts_service import PTSService
+
+
+class InspectionService(PTSService):
+    def __init__(self, base_dir: Path):
+        super().__init__(base_dir)
+        self.runner_path = self.base_dir / "services" / "inspection_batch_runner.js"
+        self.uploaded_dir = Path("/Users/shulei/Downloads/巡检报告集合-已审核/已上传的文档")
+        self.uploaded_dir.mkdir(parents=True, exist_ok=True)
+
+    def run_tasks(self, tasks: list[dict]) -> dict:
+        if not tasks:
+            raise ValueError("没有可执行的巡检任务。")
+
+        items = []
+        for task in tasks:
+            encoded_task = dict(task)
+            encoded_task["reportFiles"] = [self._encode_file(item) for item in task.get("reportFiles", [])]
+
+            config_prefix = "window.__PTS_INSPECTION_CONFIG__ = " + json.dumps(
+                {"task": encoded_task}, ensure_ascii=True
+            ) + ";\n"
+            raw = self._run_script(config_prefix + self.runner_path.read_text(encoding="utf-8"))
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"巡检流程返回内容无法解析：{raw[:500]}") from exc
+            if parsed.get("ok") and int(parsed.get("uploadedReportCount") or 0) > 0:
+                self._archive_uploaded_reports(task.get("reportFiles", []))
+            items.append(parsed)
+
+        return {"items": items}
+
+    def _encode_file(self, file_info: dict) -> dict:
+        path = Path(file_info["path"])
+        mime_type, _ = mimetypes.guess_type(path.name)
+        return {
+            "name": file_info["name"],
+            "path": str(path),
+            "mimeType": mime_type or "application/octet-stream",
+            "base64": path.read_bytes().hex(),
+        }
+
+    def _archive_uploaded_reports(self, report_files: list[dict]) -> None:
+        for file_info in report_files:
+            source = Path(file_info.get("path") or "")
+            if not source.exists() or not source.is_file():
+                continue
+            target = self._resolve_uploaded_target(source.name)
+            shutil.move(str(source), str(target))
+
+    def _resolve_uploaded_target(self, file_name: str) -> Path:
+        target = self.uploaded_dir / file_name
+        if not target.exists():
+            return target
+
+        stem = Path(file_name).stem
+        suffix = Path(file_name).suffix
+        index = 2
+        while True:
+            candidate = self.uploaded_dir / f"{stem} ({index}){suffix}"
+            if not candidate.exists():
+                return candidate
+            index += 1

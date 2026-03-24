@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>PTS工单 智能闭环平台</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  </head>
+  <body>
+    <main class="page">
+      <section class="topbar">
+        <div class="topbar-copy">
+          <p class="eyebrow">Service Operations Console</p>
+          <p class="topbar-title">PTS工单 智能闭环平台</p>
+        </div>
+        <div class="topbar-badge">已连接本机 Chrome 登录态</div>
+      </section>
+
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="hero-kicker">回访建单、巡检上传、主动服务、自动推进</p>
+          <h1>一份表格，完成回访、巡检与主动回访闭环</h1>
+          <p class="subtitle">
+            上传 Excel 或同步钉钉文档后，系统会自动识别任务、匹配本地资料，并按你选定的工作流推进处理。适合做每日批量闭环，也适合临时处理单条任务。
+          </p>
+          <div class="hero-pills">
+            <span>回访建单闭环</span>
+            <span>巡检报告上传</span>
+            <span>主动回访闭环</span>
+            <span>先校验后推进</span>
+          </div>
+        </div>
+        <div class="hero-card">
+          <div class="hero-card-head">
+            <div class="status-dot"></div>
+            <div>
+              <strong>开始前确认</strong>
+              <p>系统会复用当前机器上已经登录的 Google Chrome PTS 会话执行操作。</p>
+            </div>
+          </div>
+          <div class="check-list">
+            <div><span>01</span><p>上传 Excel 或同步钉钉文档，识别交付记录、巡检工单或主动回访任务</p></div>
+            <div><span>02</span><p>选择对应工作流，检查识别结果与本次规则</p></div>
+            <div><span>03</span><p>自动完成建单、处理、上传报告与阶段推进</p></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div class="section-kicker">Step 1</div>
+          <h2 id="upload-title">上传 Excel</h2>
+          <p id="upload-description">支持 `.xlsx` / `.xlsm`。系统会优先识别 `PTS交付链接`、`交付ID`、`客户名称`、`联系人`、`巡检工单链接`、`巡检是否完成` 类列。</p>
+        </div>
+
+        <div class="workflow-bar">
+          <label class="field-card workflow-picker">
+            <span>本次工作流</span>
+            <select id="workflow-mode">
+              {% for key, workflow in workflows.items() %}
+              <option value="{{ key }}">{{ workflow.label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <article class="workflow-copy">
+            <strong id="workflow-title">回访闭环</strong>
+            <p id="workflow-hint">创建回访工单，处理并完成回访。</p>
+          </article>
+        </div>
+
+        <div class="workflow-showcase">
+          <article id="workflow-visit-card" class="workflow-card active">
+            <div class="workflow-card-head">
+              <span class="workflow-mark">A</span>
+              <div>
+                <strong>回访闭环</strong>
+                <p>适合上传回访任务表，自动建单、处理、校验并完成回访。</p>
+              </div>
+            </div>
+            <ul class="workflow-list">
+              <li>建议表头：`PTS交付链接`、`交付ID`、`客户名称`、`回访联系人`</li>
+              <li>可统一选择回访类型和反馈模板，再按行微调联系人</li>
+              <li>输出结果：直接返回新建回访工单链接</li>
+            </ul>
+          </article>
+          <article id="workflow-inspection-card" class="workflow-card">
+            <div class="workflow-card-head">
+              <span class="workflow-mark">B</span>
+              <div>
+                <strong>巡检闭环</strong>
+                <p>适合上传巡检完成表，自动匹配本地报告并推进巡检工单。</p>
+              </div>
+            </div>
+            <ul class="workflow-list">
+              <li>建议表头：`巡检工单链接`、`巡检是否完成`、`客户名称`</li>
+              <li>系统会从本地巡检报告目录匹配 `pdf/doc/docx` 原文件并上传</li>
+              <li>输出结果：返回已推进工单，或提示无法自动指派的工单</li>
+            </ul>
+          </article>
+          <article id="workflow-proactive-card" class="workflow-card">
+            <div class="workflow-card-head">
+              <span class="workflow-mark">C</span>
+              <div>
+                <strong>超半年主动回访</strong>
+                <p>适合同步主动回访钉钉台账，按客户建联状态创建客户满意度调研工单。</p>
+              </div>
+            </div>
+            <ul class="workflow-list">
+              <li>建议字段：`客户建联状态`、`产品ID链接`、`对接工程师`、`客户联系人`、`客户联系方式`、`产品使用满意度`、`备注`</li>
+              <li>备注为空时只创建工单，不会自动处理完成</li>
+              <li>输出结果：返回新建回访工单，或提示需人工补充备注的客户</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="source-switch">
+          <button id="source-excel" type="button" class="source-tab active">Excel 导入</button>
+          <button id="source-dingtalk" type="button" class="source-tab">钉钉文档同步</button>
+          <p id="source-copy">支持上传本地 Excel，适合一次性批量处理。</p>
+        </div>
+
+        <form id="upload-form" class="upload-form">
+          <label id="upload-box" class="upload-box">
+            <input id="excel-file" name="file" type="file" accept=".xlsx,.xlsm,.xltx,.xltm">
+            <span id="upload-box-title">拖入或选择 Excel 文件</span>
+            <small id="file-name">未选择文件</small>
+            <em id="upload-tip-primary">回访建议列：PTS交付链接 / 交付ID / 客户名称 / 回访联系人</em>
+            <em id="upload-tip-secondary">巡检建议列：客户名称 / 巡检工单链接 / 巡检是否完成</em>
+          </label>
+          <div class="upload-actions">
+            <button type="submit" class="primary">上传并识别</button>
+            <p id="upload-action-copy">系统会自动识别可处理行，并默认勾选。</p>
+          </div>
+        </form>
+
+        <div id="dingtalk-panel" class="dingtalk-panel hidden">
+          <article class="dingtalk-card">
+            <div class="dingtalk-head">
+              <div>
+                <strong id="dingtalk-title">同步钉钉文档实时数据</strong>
+                <p id="dingtalk-description">直接读取你当前已登录 Chrome 会话中的钉钉文档数据，不会回写或修改原表。</p>
+              </div>
+              <span class="read-only-pill">只读</span>
+            </div>
+            <div class="dingtalk-meta">
+              <div>
+                <span>当前文档</span>
+                <a id="dingtalk-link" href="#" target="_blank" rel="noreferrer">打开钉钉文档</a>
+              </div>
+              <div>
+                <span>同步说明</span>
+                <p id="dingtalk-hint">系统会读取钉钉文档里的实时数据，然后仅写入本应用缓存继续后续闭环流程。</p>
+              </div>
+            </div>
+            <div class="dingtalk-actions">
+              <button id="sync-dingtalk" type="button" class="primary">同步并预览当前钉钉文档</button>
+              <small>同步只会读取实时台账并在本页面预览，不会修改钉钉文档中的任何单元格、字段、记录或视图。</small>
+            </div>
+          </article>
+        </div>
+        <div id="upload-summary" class="summary hidden"></div>
+      </section>
+
+      <section id="mapping-panel" class="panel hidden">
+        <div class="panel-header">
+          <div class="section-kicker">Step 2</div>
+          <h2 id="mapping-title">设定本次批量规则</h2>
+          <p id="mapping-hint">你可以先统一设置回访类型和反馈模板，再按行微调联系人。</p>
+        </div>
+
+        <div id="visit-controls" class="controls">
+          <label class="field-card">
+            <span>统一回访类型</span>
+            <select id="global-visit-type">
+              {% for key, preset in presets.items() %}
+              <option value="{{ key }}">{{ preset.label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="wide field-card">
+            <span>统一客户意见反馈</span>
+            <textarea id="global-feedback" rows="5"></textarea>
+          </label>
+          <div class="control-actions">
+            <button id="apply-global" type="button" class="secondary">同步到全部行</button>
+            <p>同步后仍可逐条改联系人。</p>
+          </div>
+        </div>
+
+        <div id="inspection-controls" class="inspection-rules hidden">
+          <article class="inspection-card">
+            <strong>巡检闭环规则</strong>
+            <p>巡检同步会直接读取钉钉实时台账，并按当前闭环口径筛出本月待处理巡检工单。系统会优先把工单负责人指定为 `舒磊`，必要时先把舒磊加入关联交付成员。</p>
+          </article>
+          <article class="inspection-card">
+            <strong>巡检报告来源</strong>
+            <p id="report-root">{{ report_root }}</p>
+            <p>系统会按客户名称匹配 `pdf / doc / docx`；同步阶段只做预览，点击执行后才会真正上传并推进工单，成功上传的原文件会移动到 `已上传的文档`。</p>
+          </article>
+        </div>
+
+        <div id="proactive-controls" class="inspection-rules hidden">
+          <article class="inspection-card">
+            <strong>主动回访闭环规则</strong>
+            <p>只处理 `客户建联状态 = 已建联` 的行。系统会根据 `产品ID链接` 反查交付，再创建 `客户满意度调研` 工单，回访人取钉钉文档里的对接工程师。</p>
+          </article>
+          <article class="inspection-card">
+            <strong>备注处理规则</strong>
+            <p>如果 `备注` 为空，只创建工单并返回客户名称与 PTS 链接，不会继续处理或完成回访。</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="rows-panel" class="panel hidden">
+        <div class="panel-header">
+          <div class="section-kicker">Step 3</div>
+          <h2>检查识别结果</h2>
+          <p id="rows-hint">建议在这里看一眼联系人和链接；页面会默认勾选可处理行。</p>
+        </div>
+        <div class="table-tools">
+          <button id="select-all" type="button" class="ghost">全选</button>
+          <button id="unselect-all" type="button" class="ghost">全不选</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead id="rows-head"></thead>
+            <tbody id="rows-body"></tbody>
+          </table>
+        </div>
+        <div class="process-bar">
+          <button id="process-btn" type="button" class="primary">创建并闭环回访工单</button>
+          <span id="process-hint">系统会先校验内容，再执行完成回访。</span>
+        </div>
+      </section>
+
+      <section id="results-panel" class="panel hidden">
+        <div class="panel-header">
+          <div class="section-kicker">Step 4</div>
+          <h2>执行结果</h2>
+          <p id="results-hint">成功的工单会在这里直接给出链接。</p>
+        </div>
+        <div id="results-body" class="results"></div>
+      </section>
+    </main>
+
+    <script>
+      window.PRESETS = {{ presets|tojson }};
+      window.WORKFLOWS = {{ workflows|tojson }};
+      window.REPORT_ROOT = {{ report_root|tojson }};
+      window.DINGTALK_SOURCES = {{ dingtalk_sources|tojson }};
+    </script>
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+  </body>
+</html>
