@@ -50,8 +50,10 @@ tell application "Google Chrome"
   end if
   set URL of active tab of front window to "{PTS_URL}"
   delay 2
-  set js to read POSIX file "{script_path}"
-  return execute active tab of front window javascript js
+  with timeout of 3600 seconds
+    set js to read POSIX file "{script_path}"
+    return execute active tab of front window javascript js
+  end timeout
 end tell
 """
         completed = subprocess.run(

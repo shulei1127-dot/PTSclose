@@ -22,7 +22,14 @@ class InspectionService(PTSService):
         items = []
         for task in tasks:
             encoded_task = dict(task)
-            encoded_task["reportFiles"] = [self._encode_file(item) for item in task.get("reportFiles", [])]
+            encoded_task["reportFiles"] = [
+                {
+                    "name": item["name"],
+                    "path": item["path"],
+                    "mimeType": mimetypes.guess_type(item["name"])[0] or "application/octet-stream",
+                }
+                for item in task.get("reportFiles", [])
+            ]
 
             config_prefix = "window.__PTS_INSPECTION_CONFIG__ = " + json.dumps(
                 {"task": encoded_task}, ensure_ascii=True
@@ -32,21 +39,11 @@ class InspectionService(PTSService):
                 parsed = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"巡检流程返回内容无法解析：{raw[:500]}") from exc
-            if parsed.get("ok") and int(parsed.get("uploadedReportCount") or 0) > 0:
+            if parsed.get("ok") and parsed.get("allExpectedReportsAttached"):
                 self._archive_uploaded_reports(task.get("reportFiles", []))
             items.append(parsed)
 
         return {"items": items}
-
-    def _encode_file(self, file_info: dict) -> dict:
-        path = Path(file_info["path"])
-        mime_type, _ = mimetypes.guess_type(path.name)
-        return {
-            "name": file_info["name"],
-            "path": str(path),
-            "mimeType": mime_type or "application/octet-stream",
-            "base64": path.read_bytes().hex(),
-        }
 
     def _archive_uploaded_reports(self, report_files: list[dict]) -> None:
         for file_info in report_files:

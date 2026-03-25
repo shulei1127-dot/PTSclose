@@ -34,7 +34,7 @@ class ReportMatcher:
     def __init__(self, root: str | Path = REPORT_ROOT):
         self.root = Path(root)
 
-    def match(self, company_name: str, limit: int = 2) -> list[dict]:
+    def match(self, company_name: str, limit: int | None = None) -> list[dict]:
         if not company_name.strip():
             return []
 
@@ -62,14 +62,13 @@ class ReportMatcher:
         )
 
         chosen: list[ReportFile] = []
-        by_suffix: set[str] = set()
+        seen_paths: set[Path] = set()
         for _, file_info in matched:
-            suffix_group = ".pdf" if file_info.suffix == ".pdf" else "word"
-            if suffix_group in by_suffix:
+            if file_info.path in seen_paths:
                 continue
-            by_suffix.add(suffix_group)
+            seen_paths.add(file_info.path)
             chosen.append(file_info)
-            if len(chosen) >= limit:
+            if limit is not None and len(chosen) >= limit:
                 break
 
         return [

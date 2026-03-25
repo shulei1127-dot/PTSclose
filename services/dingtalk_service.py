@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import subprocess
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -64,23 +65,36 @@ class DingTalkService:
             {"workflow": workflow, "sourceId": source.get("id", "")},
             ensure_ascii=True,
         ) + ";\n"
-        raw = self._run_script(
-            source.get("label") or "钉钉文档",
-            match_fragments,
-            source.get("title_fragments") or [],
-            config_prefix + self.runner_path.read_text(encoding="utf-8"),
-        )
-        if not raw:
-            raise RuntimeError("钉钉文档没有返回数据，请确认 Chrome 已登录且文档可打开。")
+        last_error = None
+        for attempt in range(3):
+            raw = self._run_script(
+                source.get("label") or "钉钉文档",
+                match_fragments,
+                source.get("title_fragments") or [],
+                config_prefix + self.runner_path.read_text(encoding="utf-8"),
+                delay_seconds=6 + attempt * 4,
+            )
+            if not raw:
+                last_error = RuntimeError("钉钉文档没有返回数据，请确认 Chrome 已登录且文档可打开。")
+                time.sleep(1)
+                continue
 
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"钉钉文档返回内容无法解析：{raw[:500]}") from exc
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"钉钉文档返回内容无法解析：{raw[:500]}") from exc
 
-        if not parsed.get("ok"):
+            if parsed.get("ok"):
+                return parsed
+
+            if str(parsed.get("errorCode") or "").upper() == "NO_HEADERS" and attempt < 2:
+                last_error = RuntimeError(self._format_error(parsed))
+                time.sleep(1.2 + attempt * 0.8)
+                continue
+
             raise RuntimeError(self._format_error(parsed))
-        return parsed
+
+        raise last_error or RuntimeError("读取钉钉文档失败。")
 
     def _format_error(self, parsed: dict) -> str:
         error_code = str(parsed.get("errorCode") or "").strip().upper()
@@ -367,7 +381,14 @@ class DingTalkService:
         except UnicodeDecodeError:
             return value.decode("utf-8", errors="ignore")
 
-    def _run_script(self, label: str, match_fragments: list[str], title_fragments: list[str], script_content: str) -> str:
+    def _run_script(
+        self,
+        label: str,
+        match_fragments: list[str],
+        title_fragments: list[str],
+        script_content: str,
+        delay_seconds: int = 6,
+    ) -> str:
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
             handle.write(script_content)
             temp_script = handle.name
@@ -418,7 +439,7 @@ tell application "Google Chrome"
     if foundTab is not missing value then exit repeat
   end repeat
   if foundTab is missing value then error "TAB_NOT_FOUND"
-  delay 6
+  delay {max(1, int(delay_seconds))}
   set js to read POSIX file "{temp_script}"
   return execute active tab of front window javascript js
 end tell

@@ -1,6 +1,7 @@
 (() => {
   const config = window.__PTS_INSPECTION_CONFIG__ || {};
   const task = config.task || {};
+  const LOCAL_API_BASE = "http://127.0.0.1:5050";
 
   function gql(query, variables) {
     const xhr = new XMLHttpRequest();
@@ -164,40 +165,81 @@
     );
   }
 
-  function hexToBytes(hex) {
-    const length = Math.floor(hex.length / 2);
-    const bytes = new Uint8Array(length);
-    for (let index = 0; index < length; index += 1) {
-      bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  function fetchLocalFileBytes(fileInfo) {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${LOCAL_API_BASE}/api/local-report-bytes`, false);
+    xhr.setRequestHeader("content-type", "application/json");
+    xhr.overrideMimeType("text/plain; charset=x-user-defined");
+    xhr.send(JSON.stringify({ path: fileInfo.path }));
+    if (xhr.status < 200 || xhr.status >= 300) {
+      let message = "";
+      try {
+        const parsed = JSON.parse(xhr.responseText || "{}");
+        message = parsed.error || "";
+      } catch (_error) {
+        message = xhr.responseText || "";
+      }
+      throw new Error(message || `读取本地巡检报告失败：${fileInfo.name || fileInfo.path || ""}`);
     }
-    return bytes;
+    const text = xhr.responseText || "";
+    const bytes = new Uint8Array(text.length);
+    for (let index = 0; index < text.length; index += 1) {
+      bytes[index] = text.charCodeAt(index) & 0xff;
+    }
+    return {
+      name: xhr.getResponseHeader("X-Local-File-Name") || fileInfo.name,
+      mimeType: xhr.getResponseHeader("Content-Type") || fileInfo.mimeType || "application/octet-stream",
+      bytes,
+    };
   }
 
   function uploadFile(fileInfo) {
+    const localFile = fetchLocalFileBytes(fileInfo);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload", false);
     xhr.withCredentials = true;
     const form = new FormData();
-    const bytes = hexToBytes(fileInfo.base64 || "");
-    const blob = new Blob([bytes], { type: fileInfo.mimeType || "application/octet-stream" });
-    form.append("file", blob, fileInfo.name);
+    const blob = new Blob([localFile.bytes], { type: localFile.mimeType || fileInfo.mimeType || "application/octet-stream" });
+    form.append("file", blob, localFile.name || fileInfo.name);
     xhr.send(form);
     const parsed = JSON.parse(xhr.responseText || "{}");
     if (xhr.status < 200 || xhr.status >= 300 || parsed.err !== 0 || !parsed.id) {
-      throw new Error(parsed.msg || "上传巡检报告失败");
+      throw new Error(parsed.msg || `上传巡检报告失败：${localFile.name || fileInfo.name || ""}`);
     }
-    return parsed;
+    return {
+      ...parsed,
+      filename: fileInfo.name || localFile.name || parsed.filename,
+    };
   }
 
   function createDisplayNote(uploadedFiles) {
     return uploadedFiles.map((item) => `[${item.filename}](/f/${item.id})`).join("\\n");
   }
 
+  function collectAttachedFileNames(infoList) {
+    const names = new Set();
+    for (const item of infoList || []) {
+      for (const file of item.file || []) {
+        if (file && file.filename) {
+          names.add(file.filename);
+        }
+      }
+    }
+    return names;
+  }
+
+  function getMissingReportFiles(infoList, reportFiles) {
+    const existingNames = collectAttachedFileNames(infoList);
+    return (reportFiles || []).filter((item) => !existingNames.has(item.name));
+  }
+
   function hasAttachedFiles(infoList, fileNames) {
-    return (infoList || []).some((item) => {
-      const existingNames = new Set((item.file || []).map((file) => file.filename));
-      return fileNames.every((name) => existingNames.has(name));
-    });
+    const existingNames = collectAttachedFileNames(infoList);
+    return fileNames.every((name) => existingNames.has(name));
+  }
+
+  function supportedAutoStages() {
+    return ["begin_deal", "deal_complete", "check_work_order", "finished"];
   }
 
   function ensureShulei(me) {
@@ -236,7 +278,12 @@
       customerName: task.customerName || "",
       assigneeName: shulei.name,
       reportNames: (task.reportFiles || []).map((item) => item.name),
+      expectedReportCount: (task.reportFiles || []).length,
       uploadedReportCount: 0,
+      attachedReportCount: 0,
+      missingReportNames: [],
+      uploadedReportNames: [],
+      allExpectedReportsAttached: false,
       finalStage: null,
       error: null,
     };
@@ -251,26 +298,29 @@
     const permissionSensitive = (error) =>
       /permission|权限|forbidden|not allowed|no permission/i.test(error.message || String(error));
 
-    try {
-      const existingUserIds = new Set((detail.delivery && detail.delivery.user_list || []).map((item) => item.id));
-      if (!existingUserIds.has(shulei.id)) {
-        const userIds = Array.from(existingUserIds);
-        userIds.push(shulei.id);
-        updateDeliveryUsers(detail.delivery.id, userIds);
-        detail = workOrderByID(task.workOrderId);
-      }
+    const alreadyAssignedToShulei = detail.claim_by && detail.claim_by.id === shulei.id;
+    if (!alreadyAssignedToShulei) {
+      try {
+        const existingUserIds = new Set((detail.delivery && detail.delivery.user_list || []).map((item) => item.id));
+        if (!existingUserIds.has(shulei.id)) {
+          const userIds = Array.from(existingUserIds);
+          userIds.push(shulei.id);
+          updateDeliveryUsers(detail.delivery.id, userIds);
+          detail = workOrderByID(task.workOrderId);
+        }
 
-      if (!detail.claim_by || detail.claim_by.id !== shulei.id) {
-        updateClaimBy(task.workOrderId, shulei.id);
-        detail = workOrderByID(task.workOrderId);
+        if (!detail.claim_by || detail.claim_by.id !== shulei.id) {
+          updateClaimBy(task.workOrderId, shulei.id);
+          detail = workOrderByID(task.workOrderId);
+        }
+      } catch (error) {
+        if (permissionSensitive(error)) {
+          result.manual = true;
+          result.error = "没有指定工单负责人权限";
+          return JSON.stringify(result);
+        }
+        throw error;
       }
-    } catch (error) {
-      if (permissionSensitive(error)) {
-        result.manual = true;
-        result.error = "没有指定工单负责人权限";
-        return JSON.stringify(result);
-      }
-      throw error;
     }
 
     if (!detail.current_stage) {
@@ -291,32 +341,63 @@
       }
     }
 
-    if (detail.current_stage.id === "begin_deal") {
-      confirmStage(task.workOrderId, null);
-      detail = workOrderByID(task.workOrderId);
-    }
-
-    if (!["deal_complete", "check_work_order", "finished"].includes(detail.current_stage.id)) {
+    if (!supportedAutoStages().includes(detail.current_stage.id)) {
       throw new Error(`当前阶段不支持自动闭环：${detail.current_stage.name}`);
     }
 
     const fileNames = (task.reportFiles || []).map((item) => item.name);
-    if (task.reportFiles && task.reportFiles.length && !hasAttachedFiles(detail.info, fileNames)) {
-      const uploadedFiles = (task.reportFiles || []).map((item) => uploadFile(item));
+    let missingReportFiles = getMissingReportFiles(detail.info, task.reportFiles || []);
+    result.missingReportNames = missingReportFiles.map((item) => item.name);
+    if (task.reportFiles && task.reportFiles.length && missingReportFiles.length) {
+      const uploadedFiles = missingReportFiles.map((item) => uploadFile(item));
       addWorkOrderInfo(task.workOrderId, createDisplayNote(uploadedFiles), uploadedFiles.map((item) => item.id));
       result.uploadedReportCount = uploadedFiles.length;
+      result.uploadedReportNames = uploadedFiles.map((item) => item.filename);
       detail = workOrderByID(task.workOrderId);
+      result.missingReportNames = [];
+      result.attachedReportCount = fileNames.length;
+      result.allExpectedReportsAttached = uploadedFiles.length === fileNames.length;
+    } else {
+      result.attachedReportCount = fileNames.length - result.missingReportNames.length;
+      result.allExpectedReportsAttached = hasAttachedFiles(detail.info, fileNames);
+    }
+    if (!result.allExpectedReportsAttached) {
+      result.error = `巡检报告未上传完整，缺少：${result.missingReportNames.join(" / ") || "未知文件"}`;
+      return JSON.stringify(result);
+    }
+
+    if (detail.current_stage.id === "begin_deal") {
+      try {
+        confirmStage(task.workOrderId, shulei.id);
+        detail = workOrderByID(task.workOrderId);
+      } catch (error) {
+        if (permissionSensitive(error)) {
+          result.manual = true;
+          result.error = "NO_FINISH_DEAL_PERMISSION";
+          return JSON.stringify(result);
+        }
+        throw error;
+      }
     }
 
     if (detail.current_stage.id === "deal_complete") {
-      confirmStage(task.workOrderId, null);
-      detail = workOrderByID(task.workOrderId);
+      try {
+        confirmStage(task.workOrderId, shulei.id);
+        detail = workOrderByID(task.workOrderId);
+      } catch (error) {
+        if (permissionSensitive(error)) {
+          result.manual = true;
+          result.error = "NO_SUBMIT_REVIEW_PERMISSION";
+          return JSON.stringify(result);
+        }
+        throw error;
+      }
     }
 
     result.finalStage = detail.current_stage ? detail.current_stage.id : null;
-    result.ok = ["check_work_order", "finished"].includes(result.finalStage);
+    result.ok = ["check_work_order", "finished"].includes(result.finalStage) && result.allExpectedReportsAttached;
     if (!result.ok) {
-      result.error = "巡检工单未成功推进到审核阶段";
+      result.error = result.error || "巡检工单未成功推进到审核阶段";
     }
 
     return JSON.stringify(result);

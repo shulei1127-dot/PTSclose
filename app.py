@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import re
 import uuid
 from pathlib import Path
@@ -24,6 +26,14 @@ app.config["JSON_AS_ASCII"] = False
 
 UPLOAD_CACHE: dict[str, dict] = {}
 REPORT_MATCHER = ReportMatcher(REPORT_ROOT)
+INSPECTION_REPORT_SIZE_LIMIT = 80 * 1024 * 1024
+VISIT_OWNER_NAME = "舒磊"
+VISIT_FILTER_HEADER_GROUPS = (
+    ("回访状态", "回访闭环状态"),
+    ("回访人", "回访人员"),
+    ("回访链接", "回访工单链接"),
+    ("备注",),
+)
 
 VISIT_PRESETS = {
     "delivery": {
@@ -71,7 +81,7 @@ DINGTALK_SOURCES = {
         "label": "回访钉钉文档",
         "page_url": "https://alidocs.dingtalk.com/i/nodes/o14dA3GK8g5LavPaT7dDQqoxV9ekBD76?iframeQuery=entrance%3Ddata%26sheetId%3DIgz9TVd%26viewId%3DAKOehLK&rnd=0.5721070284996064",
         "iframe_url": "https://alidocs.dingtalk.com/iframe/notable?dt_editor_toolbar=true&biz_ver=10&docId=4j6OJ5jPAGa8eq3p&from=dingnote&dd_user_keyboard=false&dd_full_screen=true&utm_scene=person_space&mainsiteOrigin=mainsite&workspaceId=lPDmrjEgQVYr3mxd&docKey=4j6OJ5jPAGa8eq3p&dentryKey=dYjLwGnPZcmxBbeB&utm_source=portal&utm_medium=portal_space_file_tree&channelId=wiki-notable-iframe&disableGuide=false&entrance=data&sheetId=Igz9TVd&viewId=AKOehLK&scene=cloudSpace",
-        "match_fragments": ["o14dA3GK8g5LavPaT7dDQqoxV9ekBD76", "docId=4j6OJ5jPAGa8eq3p"],
+        "match_fragments": ["sheetId=Igz9TVd", "viewId=AKOehLK", "o14dA3GK8g5LavPaT7dDQqoxV9ekBD76", "docId=4j6OJ5jPAGa8eq3p"],
         "read_only": True,
     },
     "inspection": {
@@ -102,6 +112,14 @@ INSPECTION_REQUIRED_HEADERS = {"工单 ID", "公司名称"}
 
 def _json_error(message: str, status: int = 400):
     return jsonify({"ok": False, "error": message}), status
+
+
+def _corsify(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "content-type"
+    response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    response.headers["Access-Control-Expose-Headers"] = "X-Local-File-Name, Content-Type"
+    return response
 
 
 @app.get("/")
@@ -175,7 +193,7 @@ def sync_dingtalk():
         return _json_error(f"读取钉钉文档失败：{exc}", status=500)
 
     sheet_name = _clean_dingtalk_title(parsed.get("title") or source["label"])
-    rows = _build_dingtalk_rows(workflow, parsed.get("rows") or [], source, sheet_name)
+    rows = _build_dingtalk_rows(workflow, parsed.get("rows") or [], parsed.get("headers") or [], source, sheet_name)
     _enrich_rows(rows)
 
     upload_id = uuid.uuid4().hex
@@ -193,6 +211,11 @@ def sync_dingtalk():
         "captured_row_indexes": parsed.get("rowIndexes") or [],
         "captured_row_range": parsed.get("rowRange") or {},
     }
+    if workflow == "visit":
+        missing_headers = _missing_header_groups(summary["captured_headers"], VISIT_FILTER_HEADER_GROUPS)
+        summary["visit_filter_missing_headers"] = missing_headers
+        summary["visit_filter_available"] = not missing_headers
+        summary["visit_filtered_rows"] = len(rows) if not missing_headers else 0
     if workflow == "inspection":
         captured_headers = set(summary["captured_headers"])
         missing_headers = sorted(INSPECTION_REQUIRED_HEADERS - captured_headers)
@@ -274,7 +297,67 @@ def process_rows():
         return _json_error(f"执行 PTS 流程失败：{result['fatal']}", status=500)
 
     result["skipped"] = skipped
+    if workflow == "inspection":
+        result["abnormal"] = _collect_inspection_abnormal(result)
     return jsonify({"ok": True, "result": result})
+
+
+@app.route("/api/local-report", methods=["POST", "OPTIONS"])
+def local_report():
+    if request.method == "OPTIONS":
+        return _corsify(app.response_class(status=204))
+
+    payload = request.get_json(silent=True) or {}
+    path_value = payload.get("path") or ""
+    if not path_value:
+        return _corsify(jsonify({"ok": False, "error": "缺少本地文件路径。"})), 400
+
+    path = Path(path_value).expanduser().resolve()
+    report_root = REPORT_ROOT.resolve()
+    try:
+        path.relative_to(report_root)
+    except ValueError:
+        return _corsify(jsonify({"ok": False, "error": "只能读取巡检报告目录下的文件。"})), 403
+
+    if not path.exists() or not path.is_file():
+        return _corsify(jsonify({"ok": False, "error": "本地巡检报告不存在。"})), 404
+
+    mime_type, _ = mimetypes.guess_type(path.name)
+    response = jsonify(
+        {
+            "ok": True,
+            "name": path.name,
+            "mimeType": mime_type or "application/octet-stream",
+            "base64": base64.b64encode(path.read_bytes()).decode("ascii"),
+        }
+    )
+    return _corsify(response)
+
+
+@app.route("/api/local-report-bytes", methods=["POST", "OPTIONS"])
+def local_report_bytes():
+    if request.method == "OPTIONS":
+        return _corsify(app.response_class(status=204))
+
+    payload = request.get_json(silent=True) or {}
+    path_value = payload.get("path") or ""
+    if not path_value:
+        return _corsify(jsonify({"ok": False, "error": "缺少本地文件路径。"})), 400
+
+    path = Path(path_value).expanduser().resolve()
+    report_root = REPORT_ROOT.resolve()
+    try:
+        path.relative_to(report_root)
+    except ValueError:
+        return _corsify(jsonify({"ok": False, "error": "只能读取巡检报告目录下的文件。"})), 403
+
+    if not path.exists() or not path.is_file():
+        return _corsify(jsonify({"ok": False, "error": "本地巡检报告不存在。"})), 404
+
+    mime_type, _ = mimetypes.guess_type(path.name)
+    response = app.response_class(path.read_bytes(), mimetype=mime_type or "application/octet-stream")
+    response.headers["X-Local-File-Name"] = path.name
+    return _corsify(response)
 
 
 def _extract_delivery_id(value: str | None) -> str:
@@ -309,6 +392,45 @@ def _extract_product_info_id(value: str | None) -> str:
 def _is_linked_status(value: str | None) -> bool:
     normalized = re.sub(r"\s+", "", (value or "").strip().lower())
     return normalized in {"已建联", "已联系", "已触达", "是", "yes", "true"}
+
+
+def _normalize_text(value: str | None) -> str:
+    return re.sub(r"\s+", "", (value or "").strip())
+
+
+def _is_blank_value(value: str | None) -> bool:
+    normalized = _normalize_text(value).lower()
+    return normalized in {"", "-", "--", "/", "无", "空", "none", "null", "nil", "n/a", "na"}
+
+
+def _is_visit_row_match(row_map: dict[str, str]) -> bool:
+    visit_status = row_map.get("回访状态") or row_map.get("回访闭环状态") or ""
+    visit_owner = row_map.get("回访人") or row_map.get("回访人员") or ""
+    visit_link = row_map.get("回访链接") or row_map.get("回访工单链接") or ""
+    feedback_note = row_map.get("备注") or ""
+    return (
+        _normalize_text(visit_status) == "已回访"
+        and _normalize_text(visit_owner) == VISIT_OWNER_NAME
+        and _is_blank_value(visit_link)
+        and not _is_blank_value(feedback_note)
+    )
+
+
+def _has_any_key(row_map: dict[str, str], keys: tuple[str, ...]) -> bool:
+    return any(key in row_map for key in keys)
+
+
+def _is_visit_filter_available(row_map: dict[str, str]) -> bool:
+    return all(_has_any_key(row_map, keys) for keys in VISIT_FILTER_HEADER_GROUPS)
+
+
+def _missing_header_groups(headers: list[str], groups: tuple[tuple[str, ...], ...]) -> list[str]:
+    captured_headers = {str(header).strip() for header in headers if str(header).strip()}
+    missing = []
+    for group in groups:
+        if not any(key in captured_headers for key in group):
+            missing.append(group[0])
+    return missing
 
 
 def _build_visit_tasks(row_configs: list[dict], rows_by_id: dict[str, dict]) -> tuple[list[dict], list[dict]]:
@@ -369,19 +491,33 @@ def _build_inspection_tasks(row_configs: list[dict], rows_by_id: dict[str, dict]
             continue
 
         if not row.get("inspection_done"):
-            skipped.append({"id": row_id, "error": "巡检是否完成不是“是”，已跳过。"})
+            skipped.append(_build_inspection_skip(row, "巡检是否完成不是“是”，已跳过。"))
             continue
 
         work_order_link = config.get("work_order_link") or row.get("work_order_link") or ""
         work_order_id = config.get("work_order_id") or row.get("work_order_id") or _extract_delivery_id(work_order_link)
         report_match_name = (config.get("report_match_name") or row.get("report_match_name") or row.get("customer_name") or "").strip()
         report_files = REPORT_MATCHER.match(report_match_name)
+        report_state = _build_report_state(report_files)
 
         if not work_order_id:
-            skipped.append({"id": row_id, "error": "这一行没有识别到巡检工单 ID 或工单链接。"})
+            skipped.append(_build_inspection_skip(row, "这一行没有识别到巡检工单 ID 或工单链接。"))
             continue
-        if not report_files:
-            skipped.append({"id": row_id, "error": f"没有在报告目录中匹配到 “{report_match_name or '客户名称'}” 的巡检报告。"})
+        if not report_state["complete"]:
+            skipped.append(
+                _build_inspection_skip(
+                    row,
+                    _inspection_report_error(report_match_name, report_state),
+                )
+            )
+            continue
+        if report_state["size_blocked"]:
+            skipped.append(
+                _build_inspection_skip(
+                    row,
+                    _inspection_report_size_error(report_state),
+                )
+            )
             continue
 
         tasks.append(
@@ -392,6 +528,7 @@ def _build_inspection_tasks(row_configs: list[dict], rows_by_id: dict[str, dict]
                 "customerName": config.get("customer_name") or row.get("customer_name") or "",
                 "reportMatchName": report_match_name,
                 "reportFiles": report_files,
+                "expectedReportCount": len(report_files),
                 "rowNumber": row.get("row_number"),
                 "sheetName": row.get("sheet_name"),
             }
@@ -462,19 +599,118 @@ def _enrich_rows(rows: list[dict]) -> None:
     for row in rows:
         report_match_name = row.get("customer_name") or ""
         report_matches = REPORT_MATCHER.match(report_match_name)
+        report_state = _build_report_state(report_matches)
         row["report_match_name"] = report_match_name
         row["report_matches"] = report_matches
+        row["report_has_pdf"] = report_state["has_pdf"]
+        row["report_has_word"] = report_state["has_word"]
+        row["report_complete"] = report_state["complete"]
+        row["report_missing_types"] = report_state["missing_types"]
+        row["report_type_summary"] = report_state["summary"]
+        row["report_size_blocked"] = report_state["size_blocked"]
+        row["report_oversize_files"] = report_state["oversize_files"]
         if "inspection_valid" in row:
             row["inspection_valid"] = bool(
-                row.get("inspection_done") and row.get("work_order_id") and report_matches
+                row.get("inspection_done")
+                and row.get("work_order_id")
+                and report_state["complete"]
+                and not report_state["size_blocked"]
             )
 
 
-def _build_dingtalk_rows(workflow: str, records: list[dict], source: dict, sheet_name: str) -> list[dict]:
+def _build_report_state(report_matches: list[dict]) -> dict:
+    suffixes = {str(item.get("suffix") or "").lower() for item in report_matches}
+    has_pdf = ".pdf" in suffixes
+    has_word = ".doc" in suffixes or ".docx" in suffixes
+    missing_types = []
+    if not has_pdf:
+        missing_types.append("PDF")
+    if not has_word:
+        missing_types.append("Word")
+    oversize_files = [
+        {
+            "name": str(item.get("name") or ""),
+            "size": int(item.get("size") or 0),
+        }
+        for item in report_matches
+        if int(item.get("size") or 0) > INSPECTION_REPORT_SIZE_LIMIT
+    ]
+    return {
+        "has_pdf": has_pdf,
+        "has_word": has_word,
+        "complete": has_pdf and has_word,
+        "missing_types": missing_types,
+        "summary": " / ".join(missing_types) if missing_types else "PDF + Word",
+        "size_blocked": bool(oversize_files),
+        "oversize_files": oversize_files,
+    }
+
+
+def _inspection_report_error(report_match_name: str, report_state: dict) -> str:
+    if not report_match_name:
+        report_match_name = "客户名称"
+    missing_types = report_state.get("missing_types") or []
+    if len(missing_types) == 2:
+        return f"没有在报告目录中匹配到 “{report_match_name}” 的 PDF 和 Word 巡检报告。"
+    if missing_types:
+        return f"“{report_match_name}” 缺少 {' / '.join(missing_types)} 巡检报告，暂时不能自动闭环。"
+    return f"“{report_match_name}” 的巡检报告状态异常，暂时不能自动闭环。"
+
+
+def _inspection_report_size_error(report_state: dict) -> str:
+    file_names = [item.get("name") or "" for item in (report_state.get("oversize_files") or [])]
+    if not file_names:
+        return "巡检报告超过 80MB，暂时不能自动闭环。"
+    return f"巡检报告超过 80MB，已标记为不可处理：{' / '.join(file_names)}"
+
+
+def _build_inspection_skip(row: dict | None, error: str) -> dict:
+    row = row or {}
+    return {
+        "id": row.get("id") or "",
+        "customerName": row.get("customer_name") or "",
+        "workOrderId": row.get("work_order_id") or "",
+        "workOrderLink": row.get("work_order_link") or "",
+        "error": error,
+    }
+
+
+def _collect_inspection_abnormal(result: dict) -> list[dict]:
+    abnormal: list[dict] = []
+    for item in result.get("skipped") or []:
+        abnormal.append(
+            {
+                "customerName": item.get("customerName") or "",
+                "workOrderId": item.get("workOrderId") or "",
+                "workOrderLink": item.get("workOrderLink") or "",
+                "reason": item.get("error") or "未执行",
+                "status": "skipped",
+            }
+        )
+    for item in result.get("items") or []:
+        if item.get("ok"):
+            continue
+        abnormal.append(
+            {
+                "customerName": item.get("customerName") or "",
+                "workOrderId": item.get("workOrderId") or "",
+                "workOrderLink": item.get("workOrderLink") or "",
+                "reason": item.get("error") or "未正常闭环",
+                "status": "manual" if item.get("manual") else "failed",
+            }
+        )
+    return abnormal
+
+
+def _build_dingtalk_rows(workflow: str, records: list[dict], headers: list[str], source: dict, sheet_name: str) -> list[dict]:
     rows: list[dict] = []
+    normalized_headers = [str(header).strip() for header in headers if str(header).strip()]
 
     for index, record in enumerate(records, start=1):
         row_map = {str(key).strip(): ("" if value is None else str(value).strip()) for key, value in record.items()}
+        for header in normalized_headers:
+            row_map.setdefault(header, "")
+        row_number = row_map.get("__rowindex") or index
         customer_name = (
             row_map.get("客户名称")
             or row_map.get("公司名称")
@@ -491,11 +727,29 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], source: dict, sheet
         feedback_note = ""
         proactive_valid = False
         proactive_manual_only = False
+        visit_filter_available = False
+        visit_filter_match = False
 
         if workflow == "visit":
-            pts_link = row_map.get("PTS交付链接") or row_map.get("PTS 交付链接") or ""
-            delivery_id = _extract_delivery_id(pts_link)
-            preferred_contact_name = row_map.get("对接人") or row_map.get("回访联系人") or ""
+            visit_filter_available = _is_visit_filter_available(row_map)
+            visit_filter_match = _is_visit_row_match(row_map) if visit_filter_available else False
+            if visit_filter_available and not visit_filter_match:
+                continue
+            pts_link = (
+                row_map.get("PTS交付链接")
+                or row_map.get("PTS 交付链接")
+                or row_map.get("PTS链接")
+                or row_map.get("交付链接")
+                or ""
+            )
+            delivery_id = row_map.get("交付ID") or _extract_delivery_id(pts_link)
+            preferred_contact_name = (
+                row_map.get("对接人")
+                or row_map.get("回访联系人")
+                or row_map.get("客户联系人")
+                or ""
+            )
+            feedback_note = row_map.get("备注") or ""
             inspection_done = False
             inspection_valid = False
             work_order_link = ""
@@ -537,7 +791,7 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], source: dict, sheet
             {
                 "id": f"dingtalk:{workflow}:{index}",
                 "sheet_name": sheet_name,
-                "row_number": index,
+                "row_number": row_number,
                 "raw": row_map,
                 "source_type": "dingtalk",
                 "pts_link": pts_link,
@@ -555,6 +809,8 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], source: dict, sheet
                 "engineer_name": engineer_name,
                 "satisfaction_raw": satisfaction_raw,
                 "feedback_note": feedback_note,
+                "visit_filter_available": visit_filter_available,
+                "visit_filter_match": visit_filter_match,
                 "visit_valid": visit_valid,
                 "inspection_valid": inspection_valid,
                 "proactive_valid": proactive_valid,

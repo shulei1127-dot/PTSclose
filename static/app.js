@@ -13,15 +13,15 @@ const WORKFLOW_COPY = {
     uploadBoxTitle: "拖入或选择回访任务表",
     uploadTipPrimary: "回访建议列：PTS交付链接 / 交付ID / 客户名称 / 回访联系人",
     uploadTipSecondary: "同步钉钉时，请先在 Chrome 打开对应回访文档标签页。",
-    uploadActionCopy: "系统会自动识别可处理回访行，并默认勾选。",
+    uploadActionCopy: "系统会先筛出“已回访 + 舒磊 + 回访链接为空 + 备注不为空”的记录，再默认勾选可处理行。",
     mappingTitle: "设定本次批量规则",
     mappingHint: "你可以先统一设置回访类型和反馈模板，再按行微调联系人。",
-    rowsHint: "建议在这里看一眼联系人和链接；页面会默认勾选可处理行。",
+    rowsHint: "这里只展示回访钉钉台账中符合“已回访、回访人舒磊、回访链接为空、备注不为空”的待闭环记录。",
     processText: "创建并闭环回访工单",
     processHint: "同步钉钉只会读取数据，真正执行建单与闭环要点击这个按钮。",
     resultsHint: "成功的回访工单会在这里直接给出链接。",
     sourceCopyExcel: "支持上传本地 Excel，适合一次性批量处理。",
-    sourceCopyDingTalk: "直接读取回访钉钉文档实时数据，适合同步最新台账，不需要下载离线表。",
+    sourceCopyDingTalk: "直接读取回访钉钉文档实时数据，并先筛出待闭环记录，不需要下载离线表。",
   },
   inspection: {
     uploadTitle: "导入巡检任务表",
@@ -230,7 +230,17 @@ function renderSummary(summary) {
   const totalRows = summary.total_rows || 0;
 
   if (isVisitWorkflow()) {
+    const missingHeaders = summary.visit_filter_missing_headers || [];
+    const filterWarning = summary.visit_filter_available === false
+      ? `
+      <article class="summary-card warning wide">
+        <strong>当前回访视图缺少筛选列</strong>
+        <span>缺少 ${missingHeaders.join(" / ")}，所以本次先展示已识别到的客户名称、交付ID 和 PTS 链接，方便你回表排查；还没有应用“已回访 / 舒磊 / 回访链接为空 / 备注不为空”的预筛选。</span>
+      </article>
+    `
+      : "";
     elements.uploadSummary.innerHTML = `
+      ${filterWarning}
       <article class="summary-card">
         <strong>${totalRows}</strong>
         <span>识别到的总行数</span>
@@ -312,7 +322,7 @@ function statusPill(label, kind) {
 
 function linkHtml(link) {
   if (!link) return `<small>未识别到链接</small>`;
-  return `<a href="${link}" target="_blank" rel="noreferrer">${escapeHtml(link)}</a>`;
+  return `<a class="inline-link" href="${link}" target="_blank" rel="noreferrer">${escapeHtml(link)}</a>`;
 }
 
 function reportFilesHtml(row) {
@@ -320,7 +330,24 @@ function reportFilesHtml(row) {
   if (!reports.length) {
     return `<small>没有在报告目录中匹配到文件</small>`;
   }
-  return reports.map((item) => `<span class="file-chip">${escapeHtml(item.name)}</span>`).join("");
+  return reports
+    .map((item) => {
+      const sizeMb = Number(item.size || 0) / 1024 / 1024;
+      const oversize = sizeMb > 80;
+      const sizeText = Number.isFinite(sizeMb) && sizeMb > 0 ? ` · ${Math.round(sizeMb * 10) / 10}MB` : "";
+      return `<span class="file-chip ${oversize ? "oversize" : ""}">${escapeHtml(item.name)}${escapeHtml(sizeText)}</span>`;
+    })
+    .join("");
+}
+
+function inspectionMissingTypesText(row) {
+  const missing = row.report_missing_types || [];
+  return missing.length ? missing.join(" / ") : "";
+}
+
+function inspectionOversizeText(row) {
+  const files = row.report_oversize_files || [];
+  return files.map((item) => item.name || "").filter(Boolean).join(" / ");
 }
 
 function rowStatusHtml(row) {
@@ -332,6 +359,8 @@ function rowStatusHtml(row) {
     if (!row.inspection_done) return statusPill("巡检未完成", "warn");
     if (!row.work_order_id) return statusPill("缺少工单 ID", "invalid");
     if (!(row.report_matches || []).length) return statusPill("未匹配报告", "warn");
+    if (row.report_size_blocked) return statusPill("文档超过80MB", "invalid");
+    if (!row.report_complete) return statusPill(`缺少${inspectionMissingTypesText(row)}报告`, "warn");
     return statusPill("可处理", "valid");
   }
 
@@ -397,13 +426,34 @@ function renderTableHead() {
 
 function renderVisitRows() {
   elements.rowsBody.innerHTML = state.rows
-    .map(
-      (row) => `
+    .map((row) => {
+      const raw = row.raw || {};
+      const customerName =
+        row.customer_name ||
+        raw["客户名称"] ||
+        raw["公司名称"] ||
+        raw["客户"] ||
+        "";
+      const ptsLink =
+        row.pts_link ||
+        raw["PTS交付链接"] ||
+        raw["PTS 交付链接"] ||
+        raw["PTS链接"] ||
+        raw["交付链接"] ||
+        "";
+      const deliveryId = row.delivery_id || raw["交付ID"] || "";
+      const preferredContact =
+        row.preferred_contact_name ||
+        raw["回访联系人"] ||
+        raw["对接人"] ||
+        raw["客户联系人"] ||
+        "";
+      return `
       <tr data-row-id="${row.id}">
-        <td><input type="checkbox" class="row-select" ${row.visit_valid ? "checked" : ""} ${row.visit_valid ? "" : "disabled"}></td>
-        <td>${escapeHtml(row.customer_name || "")}<small>${escapeHtml(row.sheet_name)} · 第 ${row.row_number} 行</small></td>
-        <td>${escapeHtml(row.delivery_id || "")}</td>
-        <td>${linkHtml(row.pts_link)}</td>
+        <td class="col-check"><input type="checkbox" class="row-select" ${row.visit_valid ? "checked" : ""} ${row.visit_valid ? "" : "disabled"}></td>
+        <td class="col-customer"><div class="cell-stack"><strong class="cell-title">${escapeHtml(customerName)}</strong><small>${escapeHtml(row.sheet_name)} · 第 ${row.row_number} 行</small></div></td>
+        <td class="col-id"><code class="cell-code">${escapeHtml(deliveryId)}</code></td>
+        <td class="col-link">${linkHtml(ptsLink)}</td>
         <td>
           <select class="row-visit-type">
             ${Object.entries(window.PRESETS)
@@ -414,27 +464,28 @@ function renderVisitRows() {
               .join("")}
           </select>
         </td>
-        <td><input type="text" class="row-contact" value="${escapeAttribute(row.preferred_contact_name || "")}" placeholder="可留空，系统自动选择"></td>
-        <td>${rowStatusHtml(row)}</td>
+        <td class="col-input"><input type="text" class="row-contact" value="${escapeAttribute(preferredContact)}" placeholder="可留空，系统自动选择"></td>
+        <td class="col-status">${rowStatusHtml(row)}</td>
       </tr>
     `
-    )
+    })
     .join("");
 }
 
 function renderInspectionRows() {
-  elements.rowsBody.innerHTML = state.rows
+  const visibleRows = state.rows.filter((row) => (row.report_matches || []).length > 0);
+  elements.rowsBody.innerHTML = visibleRows
     .map(
       (row) => `
       <tr data-row-id="${row.id}">
-        <td><input type="checkbox" class="row-select" ${row.inspection_valid ? "checked" : ""} ${row.inspection_valid ? "" : "disabled"}></td>
-        <td>${escapeHtml(row.customer_name || "")}<small>${escapeHtml(row.sheet_name)} · 第 ${row.row_number} 行${row.engineer_name ? ` · 执行人 ${escapeHtml(row.engineer_name)}` : ""}</small></td>
-        <td>${escapeHtml(row.work_order_id || "")}</td>
-        <td>${linkHtml(row.work_order_link)}</td>
-        <td>${yesNoHtml(row.inspection_done)}</td>
-        <td><input type="text" class="row-report-match-name" value="${escapeAttribute(row.report_match_name || row.customer_name || "")}" placeholder="用于匹配报告文件"></td>
-        <td><div class="file-chip-list">${reportFilesHtml(row)}</div></td>
-        <td>${rowStatusHtml(row)}</td>
+        <td class="col-check"><input type="checkbox" class="row-select" ${row.inspection_valid ? "checked" : ""} ${row.inspection_valid ? "" : "disabled"}></td>
+        <td class="col-customer"><div class="cell-stack"><strong class="cell-title">${escapeHtml(row.customer_name || "")}</strong><small>${escapeHtml(row.sheet_name)} · 第 ${row.row_number} 行${row.engineer_name ? ` · 执行人 ${escapeHtml(row.engineer_name)}` : ""}</small></div></td>
+        <td class="col-id"><code class="cell-code">${escapeHtml(row.work_order_id || "")}</code></td>
+        <td class="col-link">${linkHtml(row.work_order_link)}</td>
+        <td class="col-badge">${yesNoHtml(row.inspection_done)}</td>
+        <td class="col-input"><input type="text" class="row-report-match-name" value="${escapeAttribute(row.report_match_name || row.customer_name || "")}" placeholder="用于匹配报告文件"></td>
+        <td class="col-files"><div class="file-chip-list">${reportFilesHtml(row)}</div></td>
+        <td class="col-status">${rowStatusHtml(row)}</td>
       </tr>
     `
     )
@@ -446,16 +497,16 @@ function renderProactiveRows() {
     .map(
       (row) => `
       <tr data-row-id="${row.id}">
-        <td><input type="checkbox" class="row-select" ${row.proactive_valid ? "checked" : ""} ${row.proactive_valid ? "" : "disabled"}></td>
-        <td>${escapeHtml(row.customer_name || "")}<small>${escapeHtml(row.sheet_name)} · 第 ${row.row_number} 行</small></td>
-        <td>${linkHtml(row.product_link)}</td>
-        <td>${escapeHtml(row.liaison_status || "")}</td>
-        <td>${escapeHtml(row.engineer_name || "")}</td>
-        <td>${escapeHtml(row.preferred_contact_name || "")}</td>
-        <td>${escapeHtml(row.preferred_contact_phone || "")}</td>
-        <td>${escapeHtml(row.satisfaction_raw || "")}</td>
-        <td>${row.feedback_note ? statusPill("已填写", "valid") : statusPill("为空", "warn")}</td>
-        <td>${rowStatusHtml(row)}</td>
+        <td class="col-check"><input type="checkbox" class="row-select" ${row.proactive_valid ? "checked" : ""} ${row.proactive_valid ? "" : "disabled"}></td>
+        <td class="col-customer"><div class="cell-stack"><strong class="cell-title">${escapeHtml(row.customer_name || "")}</strong><small>${escapeHtml(row.sheet_name)} · 第 ${row.row_number} 行</small></div></td>
+        <td class="col-link">${linkHtml(row.product_link)}</td>
+        <td class="col-badge">${escapeHtml(row.liaison_status || "")}</td>
+        <td class="col-meta">${escapeHtml(row.engineer_name || "")}</td>
+        <td class="col-meta">${escapeHtml(row.preferred_contact_name || "")}</td>
+        <td class="col-meta">${escapeHtml(row.preferred_contact_phone || "")}</td>
+        <td class="col-meta">${escapeHtml(row.satisfaction_raw || "")}</td>
+        <td class="col-status">${row.feedback_note ? statusPill("已填写", "valid") : statusPill("为空", "warn")}</td>
+        <td class="col-status">${rowStatusHtml(row)}</td>
       </tr>
     `
     )
@@ -476,7 +527,11 @@ function renderRows() {
 }
 
 function collectRowsForProcess() {
-  return state.rows.map((row) => {
+  const sourceRows = isInspectionWorkflow()
+    ? state.rows.filter((row) => (row.report_matches || []).length > 0)
+    : state.rows;
+
+  return sourceRows.map((row) => {
     const tr = elements.rowsBody.querySelector(`tr[data-row-id="${CSS.escape(row.id)}"]`);
     const base = {
       id: row.id,
@@ -524,13 +579,20 @@ function renderSkipped(result) {
         <article class="result-item error">
           <strong>跳过</strong>
           <div class="result-main">
+            <div>客户：${escapeHtml(item.customerName || "")}</div>
+            <div>工单ID：${escapeHtml(item.workOrderId || "")}</div>
             <div>数据行：${escapeHtml(item.id || "")}</div>
           </div>
-          <small>${escapeHtml(item.error || "")}</small>
+          ${item.workOrderLink ? `<div class="result-link">工单链接：<a href="${item.workOrderLink}" target="_blank" rel="noreferrer">${escapeHtml(item.workOrderLink)}</a></div>` : ""}
+          <small>${escapeHtml(readableError(item.error || ""))}</small>
         </article>
       `
     )
     .join("");
+}
+
+function isHiddenInspectionNoReportItem(item) {
+  return /没有在报告目录中匹配到/i.test(String(item?.error || item?.reason || ""));
 }
 
 function renderVisitResults(result) {
@@ -546,7 +608,7 @@ function renderVisitResults(result) {
           <div>回访类型：${escapeHtml(presetLabel(item.visitType || ""))}</div>
         </div>
         ${item.visitLink ? `<div class="result-link">工单链接：<a href="${item.visitLink}" target="_blank" rel="noreferrer">${escapeHtml(item.visitLink)}</a></div>` : ""}
-        ${item.error ? `<small>${escapeHtml(item.error)}</small>` : ""}
+        ${item.error ? `<small>${escapeHtml(readableError(item.error))}</small>` : ""}
       </article>
     `);
   }
@@ -554,7 +616,28 @@ function renderVisitResults(result) {
 }
 
 function renderInspectionResults(result) {
-  const parts = [renderSkipped(result)];
+  const visibleAbnormal = (result.abnormal || []).filter((item) => !isHiddenInspectionNoReportItem(item));
+  const parts = [];
+  if (visibleAbnormal.length) {
+    parts.push(`
+      <article class="result-item warn">
+        <strong>未正常闭环工单</strong>
+        <div class="result-main">
+          <div>异常数量：${escapeHtml(visibleAbnormal.length)}</div>
+          <div>说明：以下客户未正常关闭，可直接按链接回看处理。</div>
+        </div>
+      </article>
+    `);
+  }
+  const visibleSkipped = (result.skipped || [])
+    .filter((item) => item.customerName || item.workOrderLink || item.workOrderId)
+    .filter((item) => !isHiddenInspectionNoReportItem(item));
+  parts.push(
+    renderSkipped({
+      ...result,
+      skipped: visibleSkipped,
+    })
+  );
   for (const item of result.items || []) {
     const kind = item.ok ? "success" : item.manual ? "warn" : "error";
     const label = item.ok ? "成功" : item.manual ? "需人工处理" : "失败";
@@ -568,8 +651,10 @@ function renderInspectionResults(result) {
           <div>最终阶段：${escapeHtml(item.finalStage || "")}</div>
         </div>
         ${item.workOrderLink ? `<div class="result-link">工单链接：<a href="${item.workOrderLink}" target="_blank" rel="noreferrer">${escapeHtml(item.workOrderLink)}</a></div>` : ""}
-        ${item.reportNames?.length ? `<small>报告文件：${escapeHtml(item.reportNames.join(" / "))}</small>` : ""}
-        ${item.error ? `<small>${escapeHtml(item.error)}</small>` : ""}
+        ${item.reportNames?.length ? `<small>期望报告：${escapeHtml(item.reportNames.join(" / "))}</small>` : ""}
+        ${(item.uploadedReportNames || []).length ? `<small>本次上传：${escapeHtml(item.uploadedReportNames.join(" / "))}</small>` : ""}
+        ${typeof item.attachedReportCount === "number" ? `<small>已附带报告：${escapeHtml(`${item.attachedReportCount}/${item.expectedReportCount || item.reportNames?.length || 0}`)}</small>` : ""}
+        ${item.error ? `<small>${escapeHtml(readableError(item.error))}</small>` : ""}
       </article>
     `);
   }
@@ -591,7 +676,7 @@ function renderProactiveResults(result) {
           <div>回访人：${escapeHtml(item.engineerName || "")}</div>
         </div>
         ${item.visitLink ? `<div class="result-link">工单链接：<a href="${item.visitLink}" target="_blank" rel="noreferrer">${escapeHtml(item.visitLink)}</a></div>` : ""}
-        ${item.error ? `<small>${escapeHtml(item.error)}</small>` : ""}
+        ${item.error ? `<small>${escapeHtml(readableError(item.error))}</small>` : ""}
         ${item.manual ? `<small>备注为空，系统只创建工单，未继续处理与完成回访。</small>` : ""}
       </article>
     `);
@@ -622,6 +707,12 @@ function escapeHtml(value) {
 
 function escapeAttribute(value) {
   return escapeHtml(value).replaceAll("'", "&#39;");
+}
+
+function readableError(message) {
+  if (message === "NO_FINISH_DEAL_PERMISSION") return "没有完成工单处理权限";
+  if (message === "NO_SUBMIT_REVIEW_PERMISSION") return "没有提交工单审核权限";
+  return message || "";
 }
 
 async function handleUploadResponse(response) {
