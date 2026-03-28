@@ -1,6 +1,7 @@
 const state = {
   uploadId: null,
   rows: [],
+  precheck: null,
   workflow: "visit",
   sourceMode: "excel",
 };
@@ -13,10 +14,10 @@ const WORKFLOW_COPY = {
     uploadBoxTitle: "拖入或选择回访任务表",
     uploadTipPrimary: "回访建议列：PTS交付链接 / 交付ID / 客户名称 / 回访联系人",
     uploadTipSecondary: "同步钉钉时，请先在 Chrome 打开对应回访文档标签页。",
-    uploadActionCopy: "系统会先筛出“已回访 + 舒磊 + 回访链接为空 + 备注不为空”的记录，再默认勾选可处理行。",
+    uploadActionCopy: "系统会先筛出“已回访 + 回访人舒磊 + 回访类型为交付满意度评价/客户满意度调研 + 回访链接为空”的记录，再默认勾选可处理行。",
     mappingTitle: "设定本次批量规则",
-    mappingHint: "你可以先统一设置回访类型和反馈模板，再按行微调联系人。",
-    rowsHint: "这里只展示回访钉钉台账中符合“已回访、回访人舒磊、回访链接为空、备注不为空”的待闭环记录。",
+    mappingHint: "你可以统一回访类型，再按行微调联系人；客户意见反馈会自动使用该行备注字段。",
+    rowsHint: "这里只展示回访钉钉台账中符合“已回访、回访人舒磊、回访类型为交付满意度评价/客户满意度调研、回访链接为空”的待闭环记录。",
     processText: "创建并闭环回访工单",
     processHint: "同步钉钉只会读取数据，真正执行建单与闭环要点击这个按钮。",
     resultsHint: "成功的回访工单会在这里直接给出链接。",
@@ -30,15 +31,15 @@ const WORKFLOW_COPY = {
     uploadBoxTitle: "拖入或选择巡检任务表",
     uploadTipPrimary: "巡检建议列：客户名称 / 巡检工单链接 / 巡检是否完成",
     uploadTipSecondary: "同步钉钉时，只需要确保 Chrome 已登录对应巡检文档；系统会直接读取台账实时数据。",
-    uploadActionCopy: "系统会按巡检台账当前闭环口径预览本月待处理巡检行，并默认勾选已匹配报告的记录。",
+    uploadActionCopy: "系统会按巡检台账当前闭环口径预览待处理巡检行，并默认勾选已匹配报告的记录。",
     mappingTitle: "确认巡检闭环规则",
-    mappingHint: "系统会把工单负责人指定为舒磊，并按客户名称自动匹配巡检报告后推进到审核阶段。钉钉同步会直接从实时台账里筛出本月待闭环巡检。",
+    mappingHint: "系统会把工单负责人指定为舒磊，并按客户名称自动匹配巡检报告后推进到审核阶段。钉钉同步会直接从实时台账里筛出待闭环巡检。",
     rowsHint: "先看一眼本次同步到的客户范围和报告匹配情况；只有“已匹配报告”的行会默认勾选，点击执行后才会真正闭环。",
     processText: "指派负责人并闭环巡检工单",
     processHint: "同步钉钉只会读取并预览数据，真正执行指派、上传和推进要点击这个按钮。",
     resultsHint: "需要人工处理的客户名和工单链接也会在这里直接返回。",
     sourceCopyExcel: "支持上传本地 Excel，适合按导出表统一处理巡检工单。",
-    sourceCopyDingTalk: "直接读取巡检钉钉文档实时台账，自动筛出本月巡检闭环队列。",
+    sourceCopyDingTalk: "直接读取巡检钉钉文档实时台账，自动筛出巡检闭环队列。",
   },
   proactive: {
     uploadTitle: "导入主动回访任务表",
@@ -96,6 +97,7 @@ const elements = {
   rowsHead: document.getElementById("rows-head"),
   rowsHint: document.getElementById("rows-hint"),
   rowsBody: document.getElementById("rows-body"),
+  precheckSummary: document.getElementById("precheck-summary"),
   globalVisitType: document.getElementById("global-visit-type"),
   globalFeedback: document.getElementById("global-feedback"),
   applyGlobal: document.getElementById("apply-global"),
@@ -143,12 +145,15 @@ function isProactiveWorkflow() {
 function resetWorkflowData() {
   state.uploadId = null;
   state.rows = [];
+  state.precheck = null;
   elements.uploadSummary.classList.add("hidden");
   elements.mappingPanel.classList.add("hidden");
   elements.rowsPanel.classList.add("hidden");
+  elements.precheckSummary.classList.add("hidden");
   elements.resultsPanel.classList.add("hidden");
   elements.rowsHead.innerHTML = "";
   elements.rowsBody.innerHTML = "";
+  elements.precheckSummary.innerHTML = "";
   elements.resultsBody.innerHTML = "";
 }
 
@@ -162,7 +167,13 @@ function presetLabel(type) {
 
 function updateGlobalFeedbackByType() {
   if (elements.globalVisitType) {
+    if (isVisitWorkflow()) {
+      elements.globalFeedback.value = "自动读取每一行“备注”字段作为客户意见反馈";
+      elements.globalFeedback.disabled = true;
+      return;
+    }
     elements.globalFeedback.value = presetFeedback(elements.globalVisitType.value);
+    elements.globalFeedback.disabled = false;
   }
 }
 
@@ -217,6 +228,7 @@ function setWorkflowUI() {
 
   elements.uploadBox.dataset.mode = currentWorkflow();
   setSourceUI();
+  updateGlobalFeedbackByType();
 }
 
 function setPanelVisibility() {
@@ -231,11 +243,12 @@ function renderSummary(summary) {
 
   if (isVisitWorkflow()) {
     const missingHeaders = summary.visit_filter_missing_headers || [];
+    const scan = summary.captured_scan || {};
     const filterWarning = summary.visit_filter_available === false
       ? `
       <article class="summary-card warning wide">
         <strong>当前回访视图缺少筛选列</strong>
-        <span>缺少 ${missingHeaders.join(" / ")}，所以本次先展示已识别到的客户名称、交付ID 和 PTS 链接，方便你回表排查；还没有应用“已回访 / 舒磊 / 回访链接为空 / 备注不为空”的预筛选。</span>
+        <span>缺少 ${missingHeaders.join(" / ")}，所以本次先展示已识别到的客户名称、交付ID 和 PTS 链接，方便你回表排查；还没有应用“已回访 / 舒磊 / 回访类型 / 回访链接为空”的预筛选。</span>
       </article>
     `
       : "";
@@ -253,6 +266,10 @@ function renderSummary(summary) {
         <strong>${Math.max(summary.recognized_links || 0, summary.recognized_ids || 0)}</strong>
         <span>预计可处理回访行数</span>
       </article>
+      <article class="summary-card">
+        <strong>${scan.collectedRows || totalRows}</strong>
+        <span>钉钉全量扫描行数</span>
+      </article>
     `;
     return;
   }
@@ -262,6 +279,11 @@ function renderSummary(summary) {
     const rowRangeText =
       rowRange.start && rowRange.end ? `${rowRange.start}-${rowRange.end}` : "未识别";
     const missingHeaders = summary.inspection_missing_required_headers || [];
+    const scan = summary.captured_scan || {};
+    const sourceStats = summary.source_stats || {};
+    const sourceHint = sourceStats.current_month_key
+      ? `${sourceStats.current_month_key}（当月）`
+      : "当月";
     const layoutWarning = missingHeaders.length
       ? `
       <article class="summary-card warning wide">
@@ -292,6 +314,18 @@ function renderSummary(summary) {
         <strong>${summary.captured_header_count || 0}</strong>
         <span>本次同步抓到的表头数量</span>
       </article>
+      <article class="summary-card">
+        <strong>${scan.collectedRows || totalRows}</strong>
+        <span>抓取全量巡检行（扫描）</span>
+      </article>
+      <article class="summary-card">
+        <strong>${sourceStats.source_total_rows || totalRows}</strong>
+        <span>巡检台账总行数</span>
+      </article>
+      <article class="summary-card">
+        <strong>${sourceStats.pending_close_rows || totalRows}</strong>
+        <span>${escapeHtml(sourceHint)} 舒磊+已完成+未闭环</span>
+      </article>
     `;
     return;
   }
@@ -312,6 +346,10 @@ function renderSummary(summary) {
     <article class="summary-card">
       <strong>${summary.proactive_manual_rows || 0}</strong>
       <span>备注为空的待人工补充行数</span>
+    </article>
+    <article class="summary-card">
+      <strong>${(summary.captured_scan || {}).collectedRows || totalRows}</strong>
+      <span>钉钉全量扫描行数</span>
     </article>
   `;
 }
@@ -335,7 +373,8 @@ function reportFilesHtml(row) {
       const sizeMb = Number(item.size || 0) / 1024 / 1024;
       const oversize = sizeMb > 80;
       const sizeText = Number.isFinite(sizeMb) && sizeMb > 0 ? ` · ${Math.round(sizeMb * 10) / 10}MB` : "";
-      return `<span class="file-chip ${oversize ? "oversize" : ""}">${escapeHtml(item.name)}${escapeHtml(sizeText)}</span>`;
+      const archivedTag = item.archived ? " · 已上传目录" : "";
+      return `<span class="file-chip ${oversize ? "oversize" : ""}">${escapeHtml(item.name)}${escapeHtml(sizeText)}${escapeHtml(archivedTag)}</span>`;
     })
     .join("");
 }
@@ -352,6 +391,9 @@ function inspectionOversizeText(row) {
 
 function rowStatusHtml(row) {
   if (isVisitWorkflow()) {
+    if (!String(row.feedback_note || "").trim()) {
+      return statusPill("备注为空", "warn");
+    }
     return row.visit_valid ? statusPill("可处理", "valid") : statusPill("缺少交付信息", "invalid");
   }
 
@@ -361,7 +403,7 @@ function rowStatusHtml(row) {
     if (!(row.report_matches || []).length) return statusPill("未匹配报告", "warn");
     if (row.report_size_blocked) return statusPill("文档超过80MB", "invalid");
     if (!row.report_complete) return statusPill(`缺少${inspectionMissingTypesText(row)}报告`, "warn");
-    return statusPill("可处理", "valid");
+    return statusPill("可尝试闭环", "valid");
   }
 
   if (!row.product_info_id) return statusPill("缺少产品 ID", "invalid");
@@ -374,6 +416,21 @@ function rowStatusHtml(row) {
 
 function yesNoHtml(value) {
   return value ? statusPill("是", "valid") : statusPill("否", "invalid");
+}
+
+function resolveVisitTypeKey(row) {
+  const rawType = String(
+    row.visit_type ||
+      row.raw?.["回访类型"] ||
+      row.raw?.["回访类别"] ||
+      ""
+  ).trim();
+  for (const [key, preset] of Object.entries(window.PRESETS || {})) {
+    if (rawType === String(preset?.label || "").trim()) {
+      return key;
+    }
+  }
+  return elements.globalVisitType.value;
 }
 
 function renderTableHead() {
@@ -448,6 +505,7 @@ function renderVisitRows() {
         raw["对接人"] ||
         raw["客户联系人"] ||
         "";
+      const visitTypeKey = resolveVisitTypeKey(row);
       return `
       <tr data-row-id="${row.id}">
         <td class="col-check"><input type="checkbox" class="row-select" ${row.visit_valid ? "checked" : ""} ${row.visit_valid ? "" : "disabled"}></td>
@@ -459,7 +517,7 @@ function renderVisitRows() {
             ${Object.entries(window.PRESETS)
               .map(
                 ([key, preset]) =>
-                  `<option value="${key}" ${key === elements.globalVisitType.value ? "selected" : ""}>${preset.label}</option>`
+                  `<option value="${key}" ${key === visitTypeKey ? "selected" : ""}>${preset.label}</option>`
               )
               .join("")}
           </select>
@@ -540,12 +598,17 @@ function collectRowsForProcess() {
     };
 
     if (isVisitWorkflow()) {
+      const raw = row.raw || {};
       return {
         ...base,
         pts_link: row.pts_link,
         preferred_contact_name: tr.querySelector(".row-contact").value.trim(),
         visit_type: tr.querySelector(".row-visit-type").value,
-        feedback_note: elements.globalFeedback.value.trim(),
+        feedback_note: String(
+          row.feedback_note ||
+            raw["备注"] ||
+            ""
+        ).trim(),
       };
     }
 
@@ -572,6 +635,57 @@ function collectRowsForProcess() {
   });
 }
 
+function renderPrecheck(precheck) {
+  state.precheck = precheck || null;
+  if (!precheck) {
+    elements.precheckSummary.classList.add("hidden");
+    elements.precheckSummary.innerHTML = "";
+    return;
+  }
+
+  const accountOk = !!precheck?.session?.accountOk;
+  const sessionOk = precheck?.session?.ok !== false;
+  const expectedUser = precheck?.session?.expectedUserName || "";
+  const currentUser = precheck?.session?.userName || "未知";
+  const sessionError = precheck?.session?.error || "";
+  const sampleSkipped = precheck.sampleSkipped || [];
+  const skipPreview = sampleSkipped.length
+    ? `
+      <div class="precheck-skip-list">
+        ${sampleSkipped
+          .map(
+            (item) => `
+          <small>· ${escapeHtml(item.customerName || item.id || "未命名行")}：${escapeHtml(readableError(item.error || ""))}</small>
+        `
+          )
+          .join("")}
+      </div>
+    `
+    : "";
+
+  elements.precheckSummary.classList.remove("hidden");
+  elements.precheckSummary.innerHTML = `
+    <article class="summary-card ${accountOk ? "" : "warning"}">
+      <strong>${sessionOk ? accountOk ? "账号校验通过" : "账号校验失败" : "账号状态未确认"}</strong>
+      <span>${expectedUser ? `当前 ${escapeHtml(currentUser)}，要求 ${escapeHtml(expectedUser)}` : `当前 ${escapeHtml(currentUser)}`}</span>
+      ${sessionError ? `<span>会话检测提示：${escapeHtml(readableError(sessionError))}</span>` : ""}
+    </article>
+    <article class="summary-card">
+      <strong>${precheck.selectedCount || 0}</strong>
+      <span>本次勾选行数</span>
+    </article>
+    <article class="summary-card">
+      <strong>${precheck.queuedCount || 0}</strong>
+      <span>预检可执行任务</span>
+    </article>
+    <article class="summary-card">
+      <strong>${precheck.skippedCount || 0}</strong>
+      <span>预检跳过任务</span>
+    </article>
+    ${skipPreview}
+  `;
+}
+
 function renderSkipped(result) {
   return (result.skipped || [])
     .map(
@@ -582,6 +696,7 @@ function renderSkipped(result) {
             <div>客户：${escapeHtml(item.customerName || "")}</div>
             <div>工单ID：${escapeHtml(item.workOrderId || "")}</div>
             <div>数据行：${escapeHtml(item.id || "")}</div>
+            <div>任务状态：${escapeHtml(item.taskState || "SKIPPED")}</div>
           </div>
           ${item.workOrderLink ? `<div class="result-link">工单链接：<a href="${item.workOrderLink}" target="_blank" rel="noreferrer">${escapeHtml(item.workOrderLink)}</a></div>` : ""}
           <small>${escapeHtml(readableError(item.error || ""))}</small>
@@ -606,6 +721,7 @@ function renderVisitResults(result) {
           <div>交付ID：${escapeHtml(item.deliveryId || "")}</div>
           <div>联系人：${escapeHtml(item.contactName || item.preferredContactName || "")}</div>
           <div>回访类型：${escapeHtml(presetLabel(item.visitType || ""))}</div>
+          <div>任务状态：${escapeHtml(item.taskState || (item.ok ? "COMPLETED" : "FAILED"))}</div>
         </div>
         ${item.visitLink ? `<div class="result-link">工单链接：<a href="${item.visitLink}" target="_blank" rel="noreferrer">${escapeHtml(item.visitLink)}</a></div>` : ""}
         ${item.error ? `<small>${escapeHtml(readableError(item.error))}</small>` : ""}
@@ -639,6 +755,11 @@ function renderInspectionResults(result) {
     })
   );
   for (const item of result.items || []) {
+    const resolvedStep =
+      (item.step && item.step !== "FAILED" ? item.step : "") ||
+      (item.trace?.lastStep || "") ||
+      (item.trace?.step || "") ||
+      "";
     const kind = item.ok ? "success" : item.manual ? "warn" : "error";
     const label = item.ok ? "成功" : item.manual ? "需人工处理" : "失败";
     parts.push(`
@@ -649,10 +770,15 @@ function renderInspectionResults(result) {
           <div>工单ID：${escapeHtml(item.workOrderId || "")}</div>
           <div>负责人：${escapeHtml(item.assigneeName || "舒磊")}</div>
           <div>最终阶段：${escapeHtml(item.finalStage || "")}</div>
+          <div>任务状态：${escapeHtml(item.taskState || (item.ok ? "COMPLETED" : item.manual ? "MANUAL_REQUIRED" : "FAILED"))}</div>
+          <div>执行步骤：${escapeHtml(resolvedStep)}</div>
+          ${item.trace?.at ? `<div>步骤时间：${escapeHtml(item.trace.at)}</div>` : ""}
+          ${item.currentUser ? `<div>当前登录账号：${escapeHtml(item.currentUser)}</div>` : ""}
         </div>
         ${item.workOrderLink ? `<div class="result-link">工单链接：<a href="${item.workOrderLink}" target="_blank" rel="noreferrer">${escapeHtml(item.workOrderLink)}</a></div>` : ""}
         ${item.reportNames?.length ? `<small>期望报告：${escapeHtml(item.reportNames.join(" / "))}</small>` : ""}
         ${(item.uploadedReportNames || []).length ? `<small>本次上传：${escapeHtml(item.uploadedReportNames.join(" / "))}</small>` : ""}
+        ${item.uploadSkippedReason ? `<small>${escapeHtml(item.uploadSkippedReason)}</small>` : ""}
         ${typeof item.attachedReportCount === "number" ? `<small>已附带报告：${escapeHtml(`${item.attachedReportCount}/${item.expectedReportCount || item.reportNames?.length || 0}`)}</small>` : ""}
         ${item.error ? `<small>${escapeHtml(readableError(item.error))}</small>` : ""}
       </article>
@@ -674,6 +800,7 @@ function renderProactiveResults(result) {
           <div>产品ID：${escapeHtml(item.productInfoId || "")}</div>
           <div>交付ID：${escapeHtml(item.deliveryId || "")}</div>
           <div>回访人：${escapeHtml(item.engineerName || "")}</div>
+          <div>任务状态：${escapeHtml(item.taskState || (item.ok ? "COMPLETED" : item.manual ? "MANUAL_REQUIRED" : "FAILED"))}</div>
         </div>
         ${item.visitLink ? `<div class="result-link">工单链接：<a href="${item.visitLink}" target="_blank" rel="noreferrer">${escapeHtml(item.visitLink)}</a></div>` : ""}
         ${item.error ? `<small>${escapeHtml(readableError(item.error))}</small>` : ""}
@@ -684,17 +811,34 @@ function renderProactiveResults(result) {
   return parts.join("");
 }
 
+function renderRunSummary(result) {
+  const summary = result.summary || {};
+  const session = result.session || {};
+  const cards = [
+    `<article class="summary-card"><strong>${summary.queuedCount || 0}</strong><span>执行队列</span></article>`,
+    `<article class="summary-card"><strong>${summary.successCount || 0}</strong><span>成功</span></article>`,
+    `<article class="summary-card"><strong>${summary.manualCount || 0}</strong><span>需人工处理</span></article>`,
+    `<article class="summary-card"><strong>${summary.failedCount || 0}</strong><span>失败</span></article>`,
+    `<article class="summary-card"><strong>${summary.skippedCount || 0}</strong><span>跳过</span></article>`,
+  ];
+  const sessionLine = session.userName || session.error
+    ? `<article class="summary-card ${(session.ok === false || (session.expectedUserName && session.userName !== session.expectedUserName)) ? "warning" : ""}"><strong>${escapeHtml(session.userName || "未知账号")}</strong><span>执行账号 ${session.expectedUserName ? `（要求 ${escapeHtml(session.expectedUserName)}）` : ""}</span>${session.error ? `<span>会话检测提示：${escapeHtml(readableError(session.error))}</span>` : ""}</article>`
+    : "";
+  return `<div class="summary run-summary">${cards.join("")}${sessionLine}</div>`;
+}
+
 function renderResults(result) {
   elements.resultsPanel.classList.remove("hidden");
+  const summaryHtml = renderRunSummary(result);
   if (isVisitWorkflow()) {
-    elements.resultsBody.innerHTML = renderVisitResults(result);
+    elements.resultsBody.innerHTML = `${summaryHtml}${renderVisitResults(result)}`;
     return;
   }
   if (isInspectionWorkflow()) {
-    elements.resultsBody.innerHTML = renderInspectionResults(result);
+    elements.resultsBody.innerHTML = `${summaryHtml}${renderInspectionResults(result)}`;
     return;
   }
-  elements.resultsBody.innerHTML = renderProactiveResults(result);
+  elements.resultsBody.innerHTML = `${summaryHtml}${renderProactiveResults(result)}`;
 }
 
 function escapeHtml(value) {
@@ -709,20 +853,44 @@ function escapeAttribute(value) {
   return escapeHtml(value).replaceAll("'", "&#39;");
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 120000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function readableError(message) {
+  const text = String(message || "");
+  if (message === "ERR_NOT_SHULEI_ACCOUNT") return "当前登录账号不是舒磊，请切换到舒磊账号后重试";
+  if (message === "ERR_ASSIGN_PERMISSION_CONTACT_INITIATOR") return "请联系工单发起人指定工单";
+  if (message === "ERR_ASSIGN_NOT_EFFECTIVE") return "修改工单负责人未生效，请手动把负责人改为舒磊后再重试";
   if (message === "NO_FINISH_DEAL_PERMISSION") return "没有完成工单处理权限";
   if (message === "NO_SUBMIT_REVIEW_PERMISSION") return "没有提交工单审核权限";
+  if (/^ERR_SCRIPT_TIMEOUT:/i.test(text)) return `执行超时（${text.split(":")[1] || "240s"}），请查看“执行步骤”定位卡点后重试`;
+  if (message === "ERR_FRONTEND_TIMEOUT") return "请求超时，系统已停止等待。请重试一次或缩小勾选范围。";
+  if (/Failed to set the 'timeout' property on 'XMLHttpRequest'/i.test(text)) {
+    return "浏览器脚本使用了不兼容的超时写法（已修复）。请强制刷新页面后重试（Mac: Command+Shift+R）。";
+  }
+  if (/Failed to execute 'send' on 'XMLHttpRequest'|Failed to fetch/i.test(text)) {
+    return "浏览器会话拦截了脚本接口请求，请确认使用 Google Chrome 普通窗口并保持 PTS 页面已登录后重试。";
+  }
   return message || "";
 }
 
 async function handleUploadResponse(response) {
   const data = await response.json();
   if (!response.ok || !data.ok) {
-    alert(data.error || "处理失败。");
+    alert(readableError(data.error || data.message || "处理失败。"));
     return null;
   }
   state.uploadId = data.upload_id;
   state.rows = data.rows || [];
+  state.precheck = null;
+  renderPrecheck(null);
   renderSummary(data.summary || {});
   setPanelVisibility();
   renderRows();
@@ -786,16 +954,21 @@ elements.uploadForm.addEventListener("submit", async (event) => {
   elements.uploadSummary.classList.add("hidden");
   elements.resultsPanel.classList.add("hidden");
   elements.processBtn.disabled = true;
+  try {
+    const response = await fetchWithTimeout("/api/upload", {
+      method: "POST",
+      body: formData,
+    }, 120000);
 
-  const response = await fetch("/api/upload", {
-    method: "POST",
-    body: formData,
-  });
-
-  const data = await handleUploadResponse(response);
-  elements.processBtn.disabled = false;
-  if (!data) return;
-  updateGlobalFeedbackByType();
+    const data = await handleUploadResponse(response);
+    elements.processBtn.disabled = false;
+    if (!data) return;
+    updateGlobalFeedbackByType();
+  } catch (error) {
+    elements.processBtn.disabled = false;
+    const message = error?.name === "AbortError" ? readableError("ERR_FRONTEND_TIMEOUT") : (error?.message || String(error));
+    alert(`上传失败：${message}`);
+  }
 });
 
 elements.syncDingtalk.addEventListener("click", async () => {
@@ -810,20 +983,27 @@ elements.syncDingtalk.addEventListener("click", async () => {
   elements.processBtn.disabled = true;
   elements.syncDingtalk.disabled = true;
   elements.syncDingtalk.textContent = "同步中...";
+  try {
+    const response = await fetchWithTimeout("/api/dingtalk/sync", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ workflow: currentWorkflow() }),
+    }, 180000);
 
-  const response = await fetch("/api/dingtalk/sync", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ workflow: currentWorkflow() }),
-  });
+    elements.syncDingtalk.disabled = false;
+    elements.syncDingtalk.textContent = "同步并预览当前钉钉文档";
 
-  elements.syncDingtalk.disabled = false;
-  elements.syncDingtalk.textContent = "同步并预览当前钉钉文档";
-
-  const data = await handleUploadResponse(response);
-  elements.processBtn.disabled = false;
-  if (!data) return;
-  updateGlobalFeedbackByType();
+    const data = await handleUploadResponse(response);
+    elements.processBtn.disabled = false;
+    if (!data) return;
+    updateGlobalFeedbackByType();
+  } catch (error) {
+    elements.syncDingtalk.disabled = false;
+    elements.syncDingtalk.textContent = "同步并预览当前钉钉文档";
+    elements.processBtn.disabled = false;
+    const message = error?.name === "AbortError" ? readableError("ERR_FRONTEND_TIMEOUT") : (error?.message || String(error));
+    alert(`同步失败：${message}`);
+  }
 });
 
 elements.processBtn.addEventListener("click", async () => {
@@ -840,28 +1020,68 @@ elements.processBtn.addEventListener("click", async () => {
   }
 
   elements.processBtn.disabled = true;
-  elements.processBtn.textContent = "处理中...";
+  elements.processBtn.textContent = "预检中...";
 
-  const response = await fetch("/api/process", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      upload_id: state.uploadId,
-      workflow: currentWorkflow(),
-      rows,
-    }),
-  });
-  const data = await response.json();
+  try {
+    const precheckResponse = await fetchWithTimeout("/api/precheck", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        upload_id: state.uploadId,
+        workflow: currentWorkflow(),
+        rows,
+      }),
+    }, 60000);
+    const precheckData = await precheckResponse.json();
+    if (!precheckResponse.ok || !precheckData.ok) {
+      elements.processBtn.disabled = false;
+      setWorkflowUI();
+      alert(readableError(precheckData.error || precheckData.message || "预检失败。"));
+      return;
+    }
 
-  elements.processBtn.disabled = false;
-  setWorkflowUI();
+    renderPrecheck(precheckData.precheck || null);
+    if (!precheckData?.precheck?.ready) {
+      elements.processBtn.disabled = false;
+      setWorkflowUI();
+      alert("预检后没有可执行任务，请先处理预检提示再重试。");
+      return;
+    }
+    if (precheckData?.precheck?.session?.ok !== false && precheckData?.precheck?.session?.accountOk === false) {
+      elements.processBtn.disabled = false;
+      setWorkflowUI();
+      alert("当前登录账号不是舒磊，请切换到舒磊账号后再执行。");
+      return;
+    }
 
-  if (!response.ok || !data.ok) {
-    alert(data.error || "处理失败。");
-    return;
+    elements.processBtn.textContent = "处理中...";
+
+    const response = await fetchWithTimeout("/api/process", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        upload_id: state.uploadId,
+        workflow: currentWorkflow(),
+        precheck_id: precheckData?.precheck?.id || "",
+      }),
+    }, 260000);
+    const data = await response.json();
+
+    elements.processBtn.disabled = false;
+    setWorkflowUI();
+
+    if (!response.ok || !data.ok) {
+      alert(readableError(data.error || data.message || "处理失败。"));
+      return;
+    }
+
+    renderResults(data.result);
+  } catch (error) {
+    elements.processBtn.disabled = false;
+    setWorkflowUI();
+    const message = error?.name === "AbortError" ? readableError("ERR_FRONTEND_TIMEOUT") : (error?.message || String(error));
+    alert(`处理失败：${message}`);
   }
-
-  renderResults(data.result);
 });
 
 updateGlobalFeedbackByType();

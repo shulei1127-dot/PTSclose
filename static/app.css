@@ -624,6 +624,16 @@ h1 {
   margin-top: 18px;
 }
 
+.summary.run-summary {
+  margin-top: 0;
+  margin-bottom: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+#precheck-summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .summary-card {
   padding: 18px 20px;
   border-radius: 22px;
@@ -643,6 +653,26 @@ h1 {
   margin-top: 6px;
   color: var(--muted);
   font-size: 14px;
+}
+
+.summary-card.warning {
+  border-color: rgba(201, 111, 50, 0.4);
+  background: rgba(255, 244, 231, 0.92);
+}
+
+.precheck-skip-list {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px dashed rgba(124, 144, 161, 0.45);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.precheck-skip-list small {
+  color: var(--muted);
+  line-height: 1.55;
 }
 
 .controls {

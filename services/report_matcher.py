@@ -28,6 +28,7 @@ class ReportFile:
     size: int
     mtime: float
     normalized_name: str
+    archived: bool
 
 
 class ReportMatcher:
@@ -55,6 +56,7 @@ class ReportMatcher:
         matched.sort(
             key=lambda item: (
                 -item[0],
+                0 if not item[1].archived else 1,
                 0 if item[1].suffix == ".pdf" else 1,
                 -item[1].mtime,
                 -item[1].size,
@@ -77,11 +79,12 @@ class ReportMatcher:
                 "path": str(file_info.path),
                 "suffix": file_info.suffix,
                 "size": file_info.size,
+                "archived": file_info.archived,
             }
             for file_info in chosen
         ]
 
-    def _index_files(self) -> list[ReportFile]:
+    def _index_files(self, include_uploaded: bool = False) -> list[ReportFile]:
         indexed: list[ReportFile] = []
         if not self.root.exists():
             return indexed
@@ -89,7 +92,8 @@ class ReportMatcher:
         for path in self.root.rglob("*"):
             if not path.is_file():
                 continue
-            if UPLOADED_DIR_NAME in path.parts:
+            archived = UPLOADED_DIR_NAME in path.parts
+            if archived and not include_uploaded:
                 continue
             if path.name.startswith(".~") or path.name.startswith(".DS_Store"):
                 continue
@@ -105,6 +109,7 @@ class ReportMatcher:
                     size=stat.st_size,
                     mtime=stat.st_mtime,
                     normalized_name=self._normalize(path.stem),
+                    archived=archived,
                 )
             )
 

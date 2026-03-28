@@ -1,6 +1,13 @@
 (() => {
   const config = window.__DINGTALK_IMPORT_CONFIG__ || {};
   let activeDocument = document;
+  const HEADER_SELECTORS = [
+    ".header-title",
+    "[role=columnheader] .header-title",
+    "[role=columnheader]",
+    "[data-role*=ColumnHeader]",
+    ".DataColumnHeader",
+  ];
 
   function normalizeText(value) {
     return String(value || "").replace(/\n+/g, " / ").replace(/\s+/g, " ").trim();
@@ -17,11 +24,24 @@
     return [...activeDocument.querySelectorAll(selector)];
   }
 
+  function queryHeaders(doc) {
+    const result = [];
+    const seen = new Set();
+    for (const selector of HEADER_SELECTORS) {
+      for (const element of [...(doc?.querySelectorAll(selector) || [])]) {
+        if (!element || seen.has(element)) continue;
+        seen.add(element);
+        result.push(element);
+      }
+    }
+    return result;
+  }
+
   function resolveDocument() {
     const iframe = document.querySelector("iframe#wiki-notable-iframe") || document.querySelector("iframe");
     const iframeDocument = iframe?.contentDocument || null;
-    const localHeaders = [...document.querySelectorAll(".header-title")];
-    const iframeHeaders = iframeDocument ? [...iframeDocument.querySelectorAll(".header-title")] : [];
+    const localHeaders = queryHeaders(document);
+    const iframeHeaders = iframeDocument ? queryHeaders(iframeDocument) : [];
 
     if (iframeHeaders.length) {
       activeDocument = iframeDocument;
@@ -40,9 +60,10 @@
   function waitForGrid(maxAttempts = 80, interval = 250) {
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const resolvedDocument = resolveDocument();
-      const headers = [...resolvedDocument.querySelectorAll(".header-title")];
+      const headers = queryHeaders(resolvedDocument);
       const gridCells = [...resolvedDocument.querySelectorAll("[role=gridcell]")];
-      if (headers.length && gridCells.length) {
+      const dataCells = [...resolvedDocument.querySelectorAll(".DataCellWrapper,[data-role*=GridCell]")];
+      if (headers.length && (gridCells.length || dataCells.length)) {
         return resolvedDocument;
       }
       wait(interval);
@@ -51,10 +72,14 @@
   }
 
   function uniqueHeaders() {
-    const items = queryAll(".header-title")
+    const items = queryHeaders(activeDocument)
       .map((element) => ({
         text: normalizeText(element.innerText),
-        col: element.parentElement?.parentElement?.getAttribute("aria-colindex") || "",
+        col:
+          element.getAttribute("aria-colindex") ||
+          element.parentElement?.getAttribute("aria-colindex") ||
+          element.parentElement?.parentElement?.getAttribute("aria-colindex") ||
+          "",
         left: Math.round(element.getBoundingClientRect().left),
       }))
       .filter((item) => item.text);
@@ -82,28 +107,43 @@
   }
 
   function findScroller(headers) {
-    const preferred =
-      activeDocument.querySelector(".grid-view.normal-grid") ||
-      activeDocument.querySelector(".grid-view") ||
-      activeDocument.querySelector("[role=grid]")?.parentElement ||
-      queryAll("div")
-        .filter((element) => element.scrollHeight > element.clientHeight + 100)
-        .sort((a, b) => b.clientHeight - a.clientHeight)[0];
-    if (preferred && preferred.clientHeight > 200 && preferred.scrollHeight > preferred.clientHeight + 100) {
-      return preferred;
-    }
-
+    const grid = activeDocument.querySelector("[role=grid]");
     const expectedText = headers.slice(0, 2).map((item) => item.text).join("\n");
-    const candidates = queryAll("div")
-      .filter((element) => {
-        if (!element || element.clientHeight < 240) return false;
-        if (element.scrollHeight <= element.clientHeight + 120) return false;
+    const seed = [
+      activeDocument.querySelector(".grid-view.normal-grid"),
+      activeDocument.querySelector(".grid-view"),
+      grid?.parentElement,
+      activeDocument.scrollingElement,
+    ].filter(Boolean);
+
+    const candidates = [
+      ...seed,
+      ...queryAll("div").filter((element) => {
+        if (!element || element.clientHeight < 220) return false;
+        if (element.scrollHeight <= element.clientHeight + 30) return false;
         const text = element.innerText || "";
         return !expectedText || text.includes(headers[0]?.text || "") || text.includes(expectedText);
-      })
-      .sort((a, b) => b.clientHeight - a.clientHeight);
+      }),
+    ].filter((item, index, arr) => arr.indexOf(item) === index);
 
-    return candidates[0] || activeDocument.querySelector("[role=grid]") || activeDocument.scrollingElement;
+    function rowSignature() {
+      const visible = groupVisibleRows(headers);
+      return visible.map((row) => String(row.__rowindex || "")).join("|");
+    }
+
+    const beforeSignature = rowSignature();
+    for (const candidate of candidates) {
+      const oldTop = candidate.scrollTop || 0;
+      const step = Math.max(120, Math.round((candidate.clientHeight || 360) * 0.65));
+      candidate.scrollTop = oldTop + step;
+      wait(70);
+      const changed = rowSignature() !== beforeSignature;
+      candidate.scrollTop = oldTop;
+      wait(40);
+      if (changed) return candidate;
+    }
+
+    return candidates[0] || grid || activeDocument.scrollingElement;
   }
 
   function groupVisibleRows(headers) {
@@ -166,33 +206,87 @@
     );
   }
 
+  function nudgeGridDown(headers) {
+    const grid = activeDocument.querySelector("[role=grid]") || activeDocument.body;
+    if (!grid) return false;
+    const before = groupVisibleRows(headers)
+      .map((row) => String(row.__rowindex || ""))
+      .join("|");
+    if (grid.focus) grid.focus();
+    grid.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown", bubbles: true }));
+    wait(120);
+    const after = groupVisibleRows(headers)
+      .map((row) => String(row.__rowindex || ""))
+      .join("|");
+    return before !== after;
+  }
+
   function collectAllRows(headers, scroller) {
     const results = new Map();
-    const horizontalSteps = scroller ? Math.max(1, Math.ceil((scroller.scrollWidth - scroller.clientWidth) / Math.max(1, scroller.clientWidth * 0.8)) + 1) : 1;
-    const verticalSteps = scroller ? Math.max(1, Math.ceil((scroller.scrollHeight - scroller.clientHeight) / Math.max(1, scroller.clientHeight * 0.8)) + 1) : 1;
+    const scan = {
+      usedScroller: !!scroller,
+      horizontalPasses: 0,
+      verticalMoves: 0,
+      stabilityRounds: 0,
+      collectedRows: 0,
+    };
+    const horizontalSteps = scroller ? Math.max(1, Math.ceil((scroller.scrollWidth - scroller.clientWidth) / Math.max(1, scroller.clientWidth * 0.75)) + 1) : 1;
 
     for (let x = 0; x < horizontalSteps; x += 1) {
+      scan.horizontalPasses += 1;
       if (scroller) {
         const nextLeft = horizontalSteps === 1 ? 0 : Math.round((scroller.scrollWidth - scroller.clientWidth) * (x / (horizontalSteps - 1)));
         scroller.scrollLeft = nextLeft;
-        wait(80);
+        wait(90);
       }
 
       const currentHeaders = uniqueHeaders();
-      for (let y = 0; y < verticalSteps; y += 1) {
-        if (scroller) {
-          const nextTop = verticalSteps === 1 ? 0 : Math.round((scroller.scrollHeight - scroller.clientHeight) * (y / (verticalSteps - 1)));
-          scroller.scrollTop = nextTop;
-          wait(80);
-        }
+      let stableRounds = 0;
+      let guard = 0;
 
+      while (guard < 420 && stableRounds < 10) {
+        guard += 1;
+        let addedCount = 0;
         const visibleRows = groupVisibleRows(currentHeaders);
         for (const row of visibleRows) {
           const key = rowKey(row);
           if (!key) continue;
-          const previous = results.get(key) || {};
-          results.set(key, { ...previous, ...row });
+          const previous = results.get(key);
+          if (!previous) {
+            addedCount += 1;
+            results.set(key, row);
+          } else {
+            const merged = { ...previous, ...row };
+            results.set(key, merged);
+          }
         }
+
+        scan.collectedRows = results.size;
+        if (addedCount > 0) stableRounds = 0;
+        else stableRounds += 1;
+        scan.stabilityRounds = Math.max(scan.stabilityRounds, stableRounds);
+
+        if (!scroller) break;
+
+        const maxTop = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+        const step = Math.max(120, Math.round((scroller.clientHeight || 360) * 0.75));
+        const oldTop = scroller.scrollTop || 0;
+        const nextTop = Math.min(maxTop, oldTop + step);
+
+        if (nextTop > oldTop) {
+          scroller.scrollTop = nextTop;
+          scan.verticalMoves += 1;
+          wait(95);
+          continue;
+        }
+
+        const nudged = nudgeGridDown(currentHeaders);
+        if (nudged) {
+          scan.verticalMoves += 1;
+          wait(80);
+          continue;
+        }
+        stableRounds += 2;
       }
     }
 
@@ -201,11 +295,12 @@
       scroller.scrollLeft = 0;
     }
 
-    return [...results.values()].sort((a, b) => {
+    const rows = [...results.values()].sort((a, b) => {
       const rowA = Number(String(a.__rowindex || "").replace(/\D+/g, "")) || 0;
       const rowB = Number(String(b.__rowindex || "").replace(/\D+/g, "")) || 0;
       return rowA - rowB;
     });
+    return { rows, scan };
   }
 
   function extractRowIndexes(rows) {
@@ -232,7 +327,8 @@
     }
 
     const scroller = findScroller(headers);
-    const rows = collectAllRows(headers, scroller);
+    const collected = collectAllRows(headers, scroller);
+    const rows = collected.rows;
     const rowIndexes = extractRowIndexes(rows);
     const rowRange = rowIndexes.length
       ? { start: rowIndexes[0], end: rowIndexes[rowIndexes.length - 1] }
@@ -243,6 +339,7 @@
       title: document.title,
       headers: headers.map((item) => item.text),
       rows,
+      scan: collected.scan,
       rowIndexes,
       rowRange,
       workflow: config.workflow || "",

@@ -16,11 +16,14 @@ import requests
 INSPECTION_FIELDS = {
     "month": "01ZM8y7",
     "work_order": "3y6GgZx",
+    "close_status": "ysMtLso",
     "customer_name": "mHe1U1b",
     "product_name": "etNirF0",
     "owner_name": "EiZExf0",
+    "owner_phase": "TYZY6IE",
     "appointment_note": "nfk0vvn",
     "completion_flag": "gCf7Ogd",
+    "completion_state": "Wfo0gN5",
     "closure_time": "lH1p1cT",
     "liaison_method": "gyFcljH",
     "service_mode": "IhF5YEz",
@@ -30,6 +33,16 @@ INSPECTION_FIELDS = {
 }
 
 INSPECTION_VALUE_LABELS = {
+    INSPECTION_FIELDS["close_status"]: {
+        "h7CV4IfCCb": "否",
+        "IVPiPfbVQK": "是",
+    },
+    INSPECTION_FIELDS["completion_flag"]: {
+        # 钉钉当前台账中“巡检是否完成 = 是”会出现两种枚举值，二者都视为已完成
+        "mXXBBYE0Vu": "是",
+        "QllTnVlJQu": "是",
+        "oVJYfHVMXq": "否",
+    },
     INSPECTION_FIELDS["liaison_method"]: {
         "OnYhWK7ztO": "企微群",
     },
@@ -40,12 +53,19 @@ INSPECTION_VALUE_LABELS = {
     },
 }
 
-# 巡检台账当前业务口径:
-# 1. 只取当月记录
-# 2. 只取“巡检是否完成”这一列为完成态的记录
-# 3. 当前舒磊闭环队列实际落在陈丽铧 / 舒磊这两类执行行上
-INSPECTION_ALLOWED_OWNER_NAMES = {"陈丽铧", "舒磊"}
-INSPECTION_COMPLETED_FLAG = "mXXBBYE0Vu"
+# 巡检闭环口径（按用户约束）:
+# 1. 只取“启动月份=当月”
+# 2. 巡检是否完成=是
+# 3. 工单是否闭环=否
+# 4. 执行人=舒磊
+INSPECTION_TARGET_OWNER_NAME = "舒磊"
+INSPECTION_DONE_YES_LABEL = "是"
+INSPECTION_CLOSED_NO_LABEL = "否"
+
+
+def _current_month_key() -> str:
+    httpdt = dt.datetime.now(tz=ZoneInfo("Asia/Shanghai"))
+    return httpdt.strftime("%Y-%m")
 
 
 class DingTalkService:
@@ -66,13 +86,13 @@ class DingTalkService:
             ensure_ascii=True,
         ) + ";\n"
         last_error = None
-        for attempt in range(3):
+        for attempt in range(4):
             raw = self._run_script(
                 source.get("label") or "钉钉文档",
                 match_fragments,
                 source.get("title_fragments") or [],
                 config_prefix + self.runner_path.read_text(encoding="utf-8"),
-                delay_seconds=6 + attempt * 4,
+                delay_seconds=8 + attempt * 5,
             )
             if not raw:
                 last_error = RuntimeError("钉钉文档没有返回数据，请确认 Chrome 已登录且文档可打开。")
@@ -87,7 +107,13 @@ class DingTalkService:
             if parsed.get("ok"):
                 return parsed
 
-            if str(parsed.get("errorCode") or "").upper() == "NO_HEADERS" and attempt < 2:
+            if str(parsed.get("errorCode") or "").upper() == "NO_HEADERS" and attempt < 3:
+                self._force_data_view(
+                    source.get("label") or "钉钉文档",
+                    source.get("page_url") or "",
+                    match_fragments,
+                    source.get("title_fragments") or [],
+                )
                 last_error = RuntimeError(self._format_error(parsed))
                 time.sleep(1.2 + attempt * 0.8)
                 continue
@@ -102,6 +128,9 @@ class DingTalkService:
 
         if error_code == "NO_HEADERS":
             grid_cell_count = details.get("gridCellCount") or 0
+            body_preview = str(details.get("bodyPreview") or "")
+            if "自动化" in body_preview and "数据" in body_preview:
+                return "当前钉钉标签停留在自动化页面，系统已尝试切回数据表视图。请停留在\"数据\"页后重试一次。"
             if grid_cell_count:
                 return "钉钉文档已经打开，但当前表格还没稳定加载完成。请停留在数据表视图后重试一次。"
             return "没有识别到钉钉表格表头，请确认文档已打开且当前是数据表视图。"
@@ -129,24 +158,39 @@ class DingTalkService:
 
         binary = self._fetch_sheet_binary(sheet_id=sheet_id, doc_key=doc_key, dentry_key=dentry_key)
         rows = self._parse_inspection_binary(binary)
-        current_month_ms = self._current_month_start_ms()
+        current_month_key = _current_month_key()
+
+        # 解析每行状态并标记当月
+        for row in rows:
+            row["__month_key"] = self._month_key_from_timestamp(row.get("__month_ms"))
+            row["__is_current_month"] = row.get("__month_key") == current_month_key
+            row["__done_label"] = self._normalize_label(row.get("巡检是否完成"))
+            row["__closed_label"] = self._normalize_label(row.get("工单是否闭环"))
+            row["__owner_label"] = self._normalize_label(row.get("执行人"))
+
+        # 只保留：当月 + 已完成 + 未闭环 + 执行人舒磊
         filtered_rows = [
             row
             for row in rows
-            if row.get("__month_ms") == current_month_ms
-            and row.get("__completion_flag") == INSPECTION_COMPLETED_FLAG
-            and row.get("__owner_name") in INSPECTION_ALLOWED_OWNER_NAMES
+            if row.get("__owner_label") == self._normalize_label(INSPECTION_TARGET_OWNER_NAME)
+            and row.get("__is_current_month")
+            and row.get("__done_label") == self._normalize_label(INSPECTION_DONE_YES_LABEL)
+            and row.get("__closed_label") == self._normalize_label(INSPECTION_CLOSED_NO_LABEL)
         ]
 
         filtered_rows.sort(
             key=lambda item: (
-                item.get("工单计划完成时间") or "",
+                item.get("启动月份") or "",
                 item.get("公司名称") or "",
                 item.get("工单 ID") or "",
             )
         )
 
         row_indexes = list(range(1, len(filtered_rows) + 1))
+        owner_matched_rows = [row for row in rows if row.get("__owner_label") == self._normalize_label(INSPECTION_TARGET_OWNER_NAME)]
+        month_matched_rows = [row for row in owner_matched_rows if row.get("__is_current_month")]
+        done_matched_rows = [row for row in month_matched_rows if row.get("__done_label") == self._normalize_label(INSPECTION_DONE_YES_LABEL)]
+        pending_close_rows = [row for row in done_matched_rows if row.get("__closed_label") == self._normalize_label(INSPECTION_CLOSED_NO_LABEL)]
         return {
             "ok": True,
             "title": source.get("label") or "巡检钉钉文档",
@@ -154,8 +198,10 @@ class DingTalkService:
                 "工单 ID",
                 "公司名称",
                 "产品名称",
+                "启动月份",
                 "工单计划完成时间",
                 "巡检是否完成",
+                "工单是否闭环",
                 "执行人",
                 "预约备注",
                 "建联方式",
@@ -169,6 +215,14 @@ class DingTalkService:
             "rowRange": {
                 "start": row_indexes[0] if row_indexes else 0,
                 "end": row_indexes[-1] if row_indexes else 0,
+            },
+            "stats": {
+                "source_total_rows": len(rows),
+                "owner_matched_rows": len(owner_matched_rows),
+                "month_matched_rows": len(month_matched_rows),
+                "done_matched_rows": len(done_matched_rows),
+                "pending_close_rows": len(pending_close_rows),
+                "current_month_key": current_month_key,
             },
             "workflow": "inspection",
             "sourceId": source.get("id") or "",
@@ -248,12 +302,17 @@ class DingTalkService:
     def _normalize_inspection_row(self, parsed_row: dict) -> dict:
         cells = parsed_row.get("cells") or {}
         month_ms = self._cell_number(cells.get(INSPECTION_FIELDS["month"]))
+        month_text = self._month_key_from_timestamp(month_ms) or ""
         work_order_link = self._cell_display(cells.get(INSPECTION_FIELDS["work_order"]))
+        close_status = self._cell_display(cells.get(INSPECTION_FIELDS["close_status"]))
         customer_name = self._cell_display(cells.get(INSPECTION_FIELDS["customer_name"]))
         product_name = self._cell_display(cells.get(INSPECTION_FIELDS["product_name"]))
         owner_name = self._cell_display(cells.get(INSPECTION_FIELDS["owner_name"]))
+        owner_phase = self._cell_key(cells.get(INSPECTION_FIELDS["owner_phase"]))
         appointment_note = self._cell_display(cells.get(INSPECTION_FIELDS["appointment_note"]))
         completion_flag = self._cell_key(cells.get(INSPECTION_FIELDS["completion_flag"]))
+        completion_state = self._cell_key(cells.get(INSPECTION_FIELDS["completion_state"]))
+        closure_time_ms = self._cell_number(cells.get(INSPECTION_FIELDS["closure_time"]))
         closure_time = self._cell_display(cells.get(INSPECTION_FIELDS["closure_time"]))
         liaison_method = self._cell_display(cells.get(INSPECTION_FIELDS["liaison_method"]))
         service_mode = self._cell_display(cells.get(INSPECTION_FIELDS["service_mode"]))
@@ -265,12 +324,17 @@ class DingTalkService:
             "__row_id": parsed_row.get("row_id") or "",
             "__month_ms": month_ms,
             "__completion_flag": completion_flag,
+            "__owner_phase": owner_phase,
+            "__completion_state": completion_state,
             "__owner_name": owner_name,
+            "__closure_time_ms": closure_time_ms,
             "工单 ID": work_order_link,
             "公司名称": customer_name,
             "产品名称": product_name,
+            "启动月份": month_text,
             "工单计划完成时间": closure_time,
-            "巡检是否完成": "是" if completion_flag == INSPECTION_COMPLETED_FLAG else "",
+            "巡检是否完成": self._cell_display(cells.get(INSPECTION_FIELDS["completion_flag"])),
+            "工单是否闭环": close_status,
             "执行人": owner_name,
             "预约备注": appointment_note,
             "建联方式": liaison_method,
@@ -280,11 +344,29 @@ class DingTalkService:
             "客户邮箱": contact_email,
         }
 
-    def _current_month_start_ms(self) -> int:
-        today = dt.date.today()
-        first_day = today.replace(day=1)
-        first_day_dt = dt.datetime.combine(first_day, dt.time.min, tzinfo=ZoneInfo("Asia/Shanghai"))
-        return int(first_day_dt.timestamp() * 1000)
+    def _month_key_from_timestamp(self, timestamp_ms: int | None) -> str | None:
+        if not timestamp_ms:
+            return None
+        try:
+            dt_value = dt.datetime.fromtimestamp(timestamp_ms / 1000, tz=ZoneInfo("Asia/Shanghai"))
+            return dt_value.strftime("%Y-%m")
+        except Exception:
+            return None
+
+    def _month_key_to_tuple(self, key: str | None) -> tuple[int, int] | None:
+        if not key:
+            return None
+        parts = key.split("-")
+        if len(parts) != 2:
+            return None
+        try:
+            return int(parts[0]), int(parts[1])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _normalize_label(value: str | None) -> str:
+        return (value or "").strip()
 
     def _cell_key(self, value: dict | None):
         if not value:
@@ -401,47 +483,62 @@ class DingTalkService:
             applescript = f"""
 tell application "Google Chrome"
   activate
-  if (count of windows) = 0 then
-    make new window
-  end if
-  set foundTab to missing value
+  if (count of windows) = 0 then error "TAB_NOT_FOUND"
+  set targetTab to missing value
   set targetFragments to {fragment_list}
   set targetTitles to {title_list}
-  repeat with windowIndex from 1 to count of windows
-    set theWindow to window windowIndex
-    set tabCount to count of tabs of theWindow
-    repeat with tabIndex from 1 to tabCount
-      set theTab to tab tabIndex of theWindow
-      set tabURL to URL of theTab
-      set tabTitle to title of theTab
-      repeat with fragmentValue in targetFragments
-        if tabURL contains (contents of fragmentValue) then
-          set index of theWindow to 1
-          set active tab index of theWindow to tabIndex
-          set foundTab to theTab
-          exit repeat
-        end if
-      end repeat
-      if foundTab is missing value then
-        repeat with titleValue in targetTitles
-          if tabTitle contains (contents of titleValue) then
-            set index of theWindow to 1
-            set active tab index of theWindow to tabIndex
-            set foundTab to theTab
+  repeat with w in windows
+    if mode of w is "normal" then
+      repeat with t in tabs of w
+        set tabURL to URL of t
+        set tabTitle to title of t
+        repeat with fragmentValue in targetFragments
+          if tabURL contains (contents of fragmentValue) then
+            set targetTab to t
             exit repeat
           end if
         end repeat
-      end if
-      if foundTab is not missing value then
-        exit repeat
-      end if
-    end repeat
-    if foundTab is not missing value then exit repeat
+        if targetTab is missing value then
+          repeat with titleValue in targetTitles
+            if tabTitle contains (contents of titleValue) then
+              set targetTab to t
+              exit repeat
+            end if
+          end repeat
+        end if
+        if targetTab is not missing value then exit repeat
+      end repeat
+      if targetTab is not missing value then exit repeat
+    end if
   end repeat
-  if foundTab is missing value then error "TAB_NOT_FOUND"
+  if targetTab is missing value then
+    repeat with w in windows
+      repeat with t in tabs of w
+        set tabURL to URL of t
+        set tabTitle to title of t
+        repeat with fragmentValue in targetFragments
+          if tabURL contains (contents of fragmentValue) then
+            set targetTab to t
+            exit repeat
+          end if
+        end repeat
+        if targetTab is missing value then
+          repeat with titleValue in targetTitles
+            if tabTitle contains (contents of titleValue) then
+              set targetTab to t
+              exit repeat
+            end if
+          end repeat
+        end if
+        if targetTab is not missing value then exit repeat
+      end repeat
+      if targetTab is not missing value then exit repeat
+    end repeat
+  end if
+  if targetTab is missing value then error "TAB_NOT_FOUND"
   delay {max(1, int(delay_seconds))}
   set js to read POSIX file "{temp_script}"
-  return execute active tab of front window javascript js
+  return execute targetTab javascript js
 end tell
 """
             completed = subprocess.run(
@@ -453,8 +550,97 @@ end tell
             if completed.returncode != 0:
                 raw_error = (completed.stderr or completed.stdout).strip() or "osascript 执行失败"
                 if "TAB_NOT_FOUND" in raw_error:
-                    raise RuntimeError(f"请先在 Chrome 打开“{label}”对应标签页。")
+                    raise RuntimeError(f"请先在 Chrome 打开\"{label}\"对应标签页。")
                 raise RuntimeError(raw_error)
             return completed.stdout.strip()
         finally:
             Path(temp_script).unlink(missing_ok=True)
+
+    def _force_data_view(
+        self,
+        label: str,
+        page_url: str,
+        match_fragments: list[str],
+        title_fragments: list[str],
+    ) -> None:
+        if not page_url:
+            return
+        valid_fragments = [fragment.replace('"', '\\"') for fragment in match_fragments if fragment]
+        fragment_list = "{" + ", ".join(f'"{fragment}"' for fragment in valid_fragments) + "}"
+        valid_titles = [fragment.replace('"', '\\"') for fragment in title_fragments if fragment]
+        title_list = "{" + ", ".join(f'"{fragment}"' for fragment in valid_titles) + "}"
+        safe_url = page_url.replace('"', '\\"')
+        applescript = f"""
+tell application "Google Chrome"
+  activate
+  if (count of windows) = 0 then return
+  set targetTab to missing value
+  set targetFragments to {fragment_list}
+  set targetTitles to {title_list}
+  repeat with w in windows
+    if mode of w is "normal" then
+      repeat with t in tabs of w
+        set tabURL to URL of t
+        set tabTitle to title of t
+        repeat with fragmentValue in targetFragments
+          if tabURL contains (contents of fragmentValue) then
+            set targetTab to t
+            exit repeat
+          end if
+        end repeat
+        if targetTab is missing value then
+          repeat with titleValue in targetTitles
+            if tabTitle contains (contents of titleValue) then
+              set targetTab to t
+              exit repeat
+            end if
+          end repeat
+        end if
+        if targetTab is not missing value then exit repeat
+      end repeat
+      if targetTab is not missing value then exit repeat
+    end if
+  end repeat
+  if targetTab is missing value then
+    repeat with w in windows
+      repeat with t in tabs of w
+        set tabURL to URL of t
+        set tabTitle to title of t
+        repeat with fragmentValue in targetFragments
+          if tabURL contains (contents of fragmentValue) then
+            set targetTab to t
+            exit repeat
+          end if
+        end repeat
+        if targetTab is missing value then
+          repeat with titleValue in targetTitles
+            if tabTitle contains (contents of titleValue) then
+              set targetTab to t
+              exit repeat
+            end if
+          end repeat
+        end if
+        if targetTab is not missing value then exit repeat
+      end repeat
+      if targetTab is not missing value then exit repeat
+    end repeat
+  end if
+  if targetTab is not missing value then
+    set URL of targetTab to "{safe_url}"
+    delay 2
+  else
+    error "TAB_NOT_FOUND"
+  end if
+end tell
+"""
+        completed = subprocess.run(
+            ["osascript", "-e", applescript],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            raw_error = (completed.stderr or completed.stdout).strip() or "osascript 执行失败"
+            if "TAB_NOT_FOUND" in raw_error:
+                raise RuntimeError(f"请先在 Chrome 打开\"{label}\"对应标签页。")
+            raise RuntimeError(raw_error)

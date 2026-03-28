@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import mimetypes
+import os
 import re
 import uuid
 from pathlib import Path
@@ -25,14 +27,17 @@ app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
 
 UPLOAD_CACHE: dict[str, dict] = {}
+PRECHECK_CACHE: dict[str, dict] = {}
+PRECHECK_TTL_SECONDS = 30 * 60
 REPORT_MATCHER = ReportMatcher(REPORT_ROOT)
 INSPECTION_REPORT_SIZE_LIMIT = 80 * 1024 * 1024
 VISIT_OWNER_NAME = "舒磊"
+VISIT_ALLOWED_TYPES = {"交付满意度评价", "客户满意度调研"}
 VISIT_FILTER_HEADER_GROUPS = (
     ("回访状态", "回访闭环状态"),
     ("回访人", "回访人员"),
     ("回访链接", "回访工单链接"),
-    ("备注",),
+    ("回访类型", "回访类别"),
 )
 
 VISIT_PRESETS = {
@@ -92,10 +97,10 @@ DINGTALK_SOURCES = {
         "match_fragments": ["sheetId=hERWDMS", "viewId=qvGDAH2", "docId=Lk3lbmbmGPP8QOm9", "QOG9lyrgJP3gRn7RSXw4yo1eVzN67Mw4", "增值服务进度明细"],
         "title_fragments": ["增值服务进度明细"],
         "read_only": True,
-        "infer_inspection_done": True,
+        "infer_inspection_done": False,
         "assume_executor": "舒磊",
         "current_view_only": False,
-        "current_view_hint": "系统会直接读取巡检钉钉台账的实时底层数据，并按当前闭环口径自动筛出本月待处理巡检工单。",
+        "current_view_hint": "系统会直接读取巡检钉钉台账的实时底层数据，并按当前闭环口径自动筛出待处理巡检工单。",
     },
     "proactive": {
         "id": "proactive_doc",
@@ -147,6 +152,7 @@ def presets():
 
 @app.post("/api/upload")
 def upload_excel():
+    _cleanup_precheck_cache()
     file = request.files.get("file")
     if not file:
         return _json_error("请先选择一个 Excel 文件。")
@@ -181,6 +187,7 @@ def upload_excel():
 
 @app.post("/api/dingtalk/sync")
 def sync_dingtalk():
+    _cleanup_precheck_cache()
     payload = request.get_json(silent=True) or {}
     workflow = payload.get("workflow") or "visit"
     source = DINGTALK_SOURCES.get(workflow)
@@ -208,8 +215,10 @@ def sync_dingtalk():
         "proactive_manual_rows": len([row for row in rows if row.get("proactive_manual_only")]),
         "captured_headers": parsed.get("headers") or [],
         "captured_header_count": len(parsed.get("headers") or []),
+        "captured_scan": parsed.get("scan") or {},
         "captured_row_indexes": parsed.get("rowIndexes") or [],
         "captured_row_range": parsed.get("rowRange") or {},
+        "source_stats": parsed.get("stats") or {},
     }
     if workflow == "visit":
         missing_headers = _missing_header_groups(summary["captured_headers"], VISIT_FILTER_HEADER_GROUPS)
@@ -257,49 +266,130 @@ def process_rows():
     payload = request.get_json(silent=True) or {}
     upload_id = payload.get("upload_id")
     workflow = payload.get("workflow") or "visit"
+    precheck_id = payload.get("precheck_id") or ""
     row_configs = payload.get("rows") or []
 
     if not upload_id or upload_id not in UPLOAD_CACHE:
         return _json_error("上传记录不存在，请重新上传 Excel。")
-    if not row_configs:
-        return _json_error("请至少选择一行要处理的数据。")
     if workflow not in WORKFLOW_PRESETS:
         return _json_error("工作流类型无效。")
+    if not precheck_id and not row_configs:
+        return _json_error("请至少选择一行要处理的数据。")
 
-    cached = UPLOAD_CACHE[upload_id]["parsed"]
-    rows_by_id = {row["id"]: row for row in cached["rows"]}
+    _cleanup_precheck_cache()
 
-    if workflow == "visit":
-        tasks, skipped = _build_visit_tasks(row_configs, rows_by_id)
-        if not tasks:
-            return _json_error("没有可处理的有效行。")
-
-        service = PTSService(BASE_DIR)
-    elif workflow == "inspection":
-        tasks, skipped = _build_inspection_tasks(row_configs, rows_by_id)
-        if not tasks:
-            return _json_error("没有可处理的巡检工单。")
-
-        service = InspectionService(BASE_DIR)
+    if precheck_id:
+        precheck_payload = PRECHECK_CACHE.get(precheck_id)
+        if not precheck_payload:
+            return _json_error("预检快照不存在或已过期，请重新点击执行。")
+        if precheck_payload.get("upload_id") != upload_id or precheck_payload.get("workflow") != workflow:
+            return _json_error("预检快照与当前页面数据不一致，请重新同步后再执行。")
+        tasks = precheck_payload.get("tasks") or []
+        skipped = precheck_payload.get("skipped") or []
+        precheck = precheck_payload.get("precheck") or {}
+        service = (
+            PTSService(BASE_DIR)
+            if workflow == "visit"
+            else InspectionService(BASE_DIR)
+            if workflow == "inspection"
+            else ProactiveVisitService(BASE_DIR)
+        )
     else:
-        tasks, skipped = _build_proactive_tasks(row_configs, rows_by_id)
-        if not tasks:
-            return _json_error("没有可处理的主动回访工单。")
+        cached = UPLOAD_CACHE[upload_id]["parsed"]
+        rows_by_id = {row["id"]: row for row in cached["rows"]}
+        tasks, skipped, service = _build_tasks_for_workflow(workflow, row_configs, rows_by_id)
+        precheck = _build_precheck_summary(workflow, row_configs, tasks, skipped, _fetch_pts_session(workflow))
 
-        service = ProactiveVisitService(BASE_DIR)
+    if not tasks:
+        if workflow == "visit":
+            return _json_error("没有可处理的有效行。")
+        if workflow == "inspection":
+            return _json_error("没有可处理的巡检工单。")
+        return _json_error("没有可处理的主动回访工单。")
 
+    session = _fetch_pts_session(workflow)
+    if session.get("ok") and not session.get("accountOk", True):
+        actual_name = session.get("userName") or "未知账号"
+        return jsonify(
+            {
+                "ok": False,
+                "error": "ERR_NOT_SHULEI_ACCOUNT",
+                "message": f"当前登录账号为 {actual_name}，请切换到舒磊账号后重试。",
+                "session": session,
+            }
+        ), 400
+
+    started_at = _now_iso()
     try:
         result = service.run_tasks(tasks)
     except Exception as exc:
         return _json_error(f"执行 PTS 流程失败：{exc}", status=500)
+    finished_at = _now_iso()
 
     if result.get("fatal"):
         return _json_error(f"执行 PTS 流程失败：{result['fatal']}", status=500)
 
     result["skipped"] = skipped
+    result["runId"] = uuid.uuid4().hex
+    result["startedAt"] = started_at
+    result["finishedAt"] = finished_at
+    result["session"] = {
+        "ok": bool(session.get("ok")),
+        "error": session.get("error") or "",
+        "userName": session.get("userName") or "",
+        "username": session.get("username") or "",
+        "expectedUserName": session.get("expectedUserName") or "",
+        "host": session.get("host") or "",
+    }
+    result["precheck"] = precheck
+    _apply_execution_states(result)
+    result["summary"] = _build_execution_summary(result)
     if workflow == "inspection":
         result["abnormal"] = _collect_inspection_abnormal(result)
     return jsonify({"ok": True, "result": result})
+
+
+@app.post("/api/precheck")
+def precheck_rows():
+    payload = request.get_json(silent=True) or {}
+    upload_id = payload.get("upload_id")
+    workflow = payload.get("workflow") or "visit"
+    row_configs = payload.get("rows") or []
+
+    if not upload_id or upload_id not in UPLOAD_CACHE:
+        return _json_error("上传记录不存在，请重新上传 Excel。")
+    if workflow not in WORKFLOW_PRESETS:
+        return _json_error("工作流类型无效。")
+    if not row_configs:
+        return _json_error("请至少选择一行要处理的数据。")
+
+    cached = UPLOAD_CACHE[upload_id]["parsed"]
+    rows_by_id = {row["id"]: row for row in cached["rows"]}
+    tasks, skipped, _service = _build_tasks_for_workflow(workflow, row_configs, rows_by_id)
+
+    session = _fetch_pts_session(workflow)
+
+    precheck_id = uuid.uuid4().hex
+    precheck = _build_precheck_summary(workflow, row_configs, tasks, skipped, session)
+    precheck["id"] = precheck_id
+    precheck["workflow"] = workflow
+    PRECHECK_CACHE[precheck_id] = {
+        "id": precheck_id,
+        "upload_id": upload_id,
+        "workflow": workflow,
+        "tasks": tasks,
+        "skipped": skipped,
+        "precheck": precheck,
+        "created_at": precheck.get("createdAt") or _now_iso(),
+    }
+    _cleanup_precheck_cache()
+
+    return jsonify(
+        {
+            "ok": True,
+            "precheck": precheck,
+        }
+    )
 
 
 @app.route("/api/local-report", methods=["POST", "OPTIONS"])
@@ -356,7 +446,14 @@ def local_report_bytes():
 
     mime_type, _ = mimetypes.guess_type(path.name)
     response = app.response_class(path.read_bytes(), mimetype=mime_type or "application/octet-stream")
-    response.headers["X-Local-File-Name"] = path.name
+    # HTTP header value must be latin-1; Chinese file names in header will break response writing.
+    # The browser script already has fileInfo.name, so header is optional.
+    try:
+        path.name.encode("latin-1")
+    except UnicodeEncodeError:
+        pass
+    else:
+        response.headers["X-Local-File-Name"] = path.name
     return _corsify(response)
 
 
@@ -407,12 +504,15 @@ def _is_visit_row_match(row_map: dict[str, str]) -> bool:
     visit_status = row_map.get("回访状态") or row_map.get("回访闭环状态") or ""
     visit_owner = row_map.get("回访人") or row_map.get("回访人员") or ""
     visit_link = row_map.get("回访链接") or row_map.get("回访工单链接") or ""
-    feedback_note = row_map.get("备注") or ""
+    visit_type = row_map.get("回访类型") or row_map.get("回访类别") or ""
+    normalized_owner = _normalize_text(visit_owner)
+    owner_match = _normalize_text(VISIT_OWNER_NAME) in normalized_owner
+    type_match = _normalize_text(visit_type) in {_normalize_text(item) for item in VISIT_ALLOWED_TYPES}
     return (
         _normalize_text(visit_status) == "已回访"
-        and _normalize_text(visit_owner) == VISIT_OWNER_NAME
+        and owner_match
+        and type_match
         and _is_blank_value(visit_link)
-        and not _is_blank_value(feedback_note)
     )
 
 
@@ -433,6 +533,145 @@ def _missing_header_groups(headers: list[str], groups: tuple[tuple[str, ...], ..
     return missing
 
 
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _cleanup_precheck_cache() -> None:
+    now = dt.datetime.now(dt.timezone.utc)
+    expired = []
+    for precheck_id, payload in PRECHECK_CACHE.items():
+        created_at_raw = payload.get("created_at") or ""
+        try:
+            created_at = dt.datetime.fromisoformat(created_at_raw)
+        except ValueError:
+            expired.append(precheck_id)
+            continue
+        if (now - created_at).total_seconds() > PRECHECK_TTL_SECONDS:
+            expired.append(precheck_id)
+    for precheck_id in expired:
+        PRECHECK_CACHE.pop(precheck_id, None)
+
+
+def _expected_pts_operator(workflow: str) -> str:
+    if workflow in {"visit", "inspection"}:
+        return VISIT_OWNER_NAME
+    return ""
+
+
+def _normalize_name(value: str | None) -> str:
+    return re.sub(r"\s+", "", (value or "").strip())
+
+
+def _fetch_pts_session(workflow: str) -> dict:
+    expected = _expected_pts_operator(workflow)
+    if workflow not in WORKFLOW_PRESETS:
+        return {
+            "ok": False,
+            "error": "工作流类型无效。",
+            "userName": "",
+            "username": "",
+            "expectedUserName": expected,
+            "accountOk": False,
+        }
+    try:
+        session = PTSService(BASE_DIR).get_session_context()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "userName": "",
+            "username": "",
+            "host": "",
+            "href": "",
+            "expectedUserName": expected,
+            "accountOk": False,
+        }
+
+    actual_name = session.get("userName") or ""
+    account_ok = True
+    if expected:
+        account_ok = _normalize_name(actual_name) == _normalize_name(expected)
+    return {
+        **session,
+        "ok": True,
+        "expectedUserName": expected,
+        "accountOk": account_ok,
+    }
+
+
+def _build_tasks_for_workflow(workflow: str, row_configs: list[dict], rows_by_id: dict[str, dict]) -> tuple[list[dict], list[dict], object]:
+    if workflow == "visit":
+        tasks, skipped = _build_visit_tasks(row_configs, rows_by_id)
+        return tasks, skipped, PTSService(BASE_DIR)
+    if workflow == "inspection":
+        tasks, skipped = _build_inspection_tasks(row_configs, rows_by_id)
+        return tasks, skipped, InspectionService(BASE_DIR)
+    tasks, skipped = _build_proactive_tasks(row_configs, rows_by_id)
+    return tasks, skipped, ProactiveVisitService(BASE_DIR)
+
+
+def _build_precheck_summary(workflow: str, row_configs: list[dict], tasks: list[dict], skipped: list[dict], session: dict) -> dict:
+    selected_count = len([item for item in row_configs if item.get("selected", True)])
+    ready = bool(tasks)
+    expected_user = _expected_pts_operator(workflow)
+    reasons = []
+    for item in skipped[:8]:
+        reasons.append(
+            {
+                "id": item.get("id") or "",
+                "customerName": item.get("customerName") or "",
+                "workOrderLink": item.get("workOrderLink") or "",
+                "error": item.get("error") or "",
+            }
+        )
+    return {
+        "selectedCount": selected_count,
+        "queuedCount": len(tasks),
+        "skippedCount": len(skipped),
+        "ready": ready,
+        "session": {
+            "ok": bool(session.get("ok")),
+            "error": session.get("error") or "",
+            "userName": session.get("userName") or "",
+            "username": session.get("username") or "",
+            "expectedUserName": expected_user,
+            "accountOk": bool(session.get("accountOk", True)),
+            "host": session.get("host") or "",
+        },
+        "sampleSkipped": reasons,
+        "createdAt": _now_iso(),
+    }
+
+
+def _build_execution_summary(result: dict) -> dict:
+    items = result.get("items") or []
+    skipped = result.get("skipped") or []
+    success_count = len([item for item in items if item.get("ok")])
+    manual_count = len([item for item in items if not item.get("ok") and item.get("manual")])
+    failed_count = len([item for item in items if not item.get("ok") and not item.get("manual")])
+    return {
+        "queuedCount": len(items),
+        "successCount": success_count,
+        "manualCount": manual_count,
+        "failedCount": failed_count,
+        "skippedCount": len(skipped),
+    }
+
+
+def _apply_execution_states(result: dict) -> None:
+    for item in result.get("items") or []:
+        if item.get("ok"):
+            item["taskState"] = "COMPLETED"
+            continue
+        if item.get("manual"):
+            item["taskState"] = "MANUAL_REQUIRED"
+            continue
+        item["taskState"] = "FAILED"
+    for item in result.get("skipped") or []:
+        item["taskState"] = "SKIPPED"
+
+
 def _build_visit_tasks(row_configs: list[dict], rows_by_id: dict[str, dict]) -> tuple[list[dict], list[dict]]:
     tasks = []
     skipped = []
@@ -448,7 +687,7 @@ def _build_visit_tasks(row_configs: list[dict], rows_by_id: dict[str, dict]) -> 
 
         delivery_id = row.get("delivery_id") or _extract_delivery_id(config.get("pts_link") or row.get("pts_link"))
         visit_type = config.get("visit_type")
-        feedback_note = config.get("feedback_note")
+        feedback_note = (config.get("feedback_note") or row.get("feedback_note") or "").strip()
 
         if not delivery_id:
             skipped.append({"id": row_id, "error": "这一行没有识别到交付 ID 或 PTS 链接。"})
@@ -497,7 +736,8 @@ def _build_inspection_tasks(row_configs: list[dict], rows_by_id: dict[str, dict]
         work_order_link = config.get("work_order_link") or row.get("work_order_link") or ""
         work_order_id = config.get("work_order_id") or row.get("work_order_id") or _extract_delivery_id(work_order_link)
         report_match_name = (config.get("report_match_name") or row.get("report_match_name") or row.get("customer_name") or "").strip()
-        report_files = REPORT_MATCHER.match(report_match_name)
+        # 直接使用前端已匹配的报告文件，避免重复匹配导致的不一致
+        report_files = row.get("report_matches") or []
         report_state = _build_report_state(report_files)
 
         if not work_order_id:
@@ -725,6 +965,7 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], headers: list[str],
         preferred_contact_phone = ""
         satisfaction_raw = ""
         feedback_note = ""
+        visit_type_value = ""
         proactive_valid = False
         proactive_manual_only = False
         visit_filter_available = False
@@ -749,13 +990,14 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], headers: list[str],
                 or row_map.get("客户联系人")
                 or ""
             )
+            visit_type_value = row_map.get("回访类型") or row_map.get("回访类别") or ""
             feedback_note = row_map.get("备注") or ""
             inspection_done = False
             inspection_valid = False
             work_order_link = ""
             work_order_id = ""
             inspection_done_raw = ""
-            visit_valid = bool(pts_link or delivery_id)
+            visit_valid = bool(pts_link or delivery_id) and not _is_blank_value(feedback_note)
         elif workflow == "inspection":
             work_order_link = row_map.get("工单 ID") or row_map.get("巡检工单链接") or ""
             work_order_id = _extract_delivery_id(work_order_link)
@@ -809,6 +1051,7 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], headers: list[str],
                 "engineer_name": engineer_name,
                 "satisfaction_raw": satisfaction_raw,
                 "feedback_note": feedback_note,
+                "visit_type": visit_type_value,
                 "visit_filter_available": visit_filter_available,
                 "visit_filter_match": visit_filter_match,
                 "visit_valid": visit_valid,
@@ -823,4 +1066,11 @@ def _build_dingtalk_rows(workflow: str, records: list[dict], headers: list[str],
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5050)
+    debug_mode = os.environ.get("FLASK_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
+    app.run(
+        host="127.0.0.1",
+        port=5050,
+        debug=debug_mode,
+        use_reloader=debug_mode,
+        threaded=True,
+    )
